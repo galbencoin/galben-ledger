@@ -190,13 +190,14 @@ func (l *Ledger) process(id state.Hash) error {
 		}
 		var b block.Block
 		if err = b.UnmarshalBinary(raw); err != nil {
-			l.queue.Release(state.Hash(raw[:block.HashSize]))
+			l.queue.Discard(state.Hash(raw[:block.HashSize]))
 			return err
 		}
 		if err = l.db.Save(&b, parent, r.View()); err != nil {
 			l.queue.Release(b.Hash)
 			return err
 		}
+		l.queue.Saved(b.Hash)
 		l.mu.Lock()
 		l.dirty = true
 		delete(l.retries, b.Hash)

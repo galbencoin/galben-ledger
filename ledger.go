@@ -103,6 +103,7 @@ func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, 
 		clock = func() uint64 { return uint64(time.Now().Unix()) }
 	}
 	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPending(clock), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), now: clock, pending: map[state.Hash]uint64{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
+	l.queue.SetHistoryProtector(db.ProtectHistory)
 	l.retries = make(map[state.Hash]retryState)
 	l.elapsed = time.Now
 	l.issues = make(map[string]error)

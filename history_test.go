@@ -14,6 +14,7 @@ import (
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/storage/blockfile"
 	"galben.org/node/internal/storage/disk"
+	"galben.org/node/internal/validation"
 )
 
 // Remove references in a closed test database to reproduce a retention gap
@@ -29,6 +30,35 @@ func pruneFixture(t *testing.T, f *fixture, records map[state.Hash]disk.Record) 
 		}
 		check(t, db.Set(append([]byte{'B'}, id[:]...), data.Bytes(), pebble.Sync))
 	}
+}
+
+func TestPendingBranchHistory(t *testing.T) {
+	f := setup(t)
+	other := *f
+	other.cfg.DataDir = t.TempDir()
+	remote := other.open(t, nil)
+	l := f.open(t, nil)
+	root := remote.View()
+	f.mine(t, l, f.key)
+	base := l.View()
+	key := must(identity.GenerateKey())
+	var b block.Block
+	check(t, b.UnmarshalBinary(other.mine(t, remote, key)))
+	check(t, l.db.Stage(&b, root, remote.View(), false))
+	raw := other.mine(t, remote, key)
+	revision := l.db.PruneRevision()
+	if r := l.Submit(raw); r.Status != validation.PendingActivation {
+		t.Fatal(r)
+	}
+	if l.db.PruneRevision() == revision || len(l.db.Pending()) != 0 || l.View() != base {
+		t.Fatal("missing temporary protection or premature publication")
+	}
+	f.now = other.now
+	check(t, l.Process())
+	if l.View().Tip() != remote.View().Tip() || l.HasPendingActivation() {
+		t.Fatal("branch did not activate")
+	}
+	check(t, l.View().Audit())
 }
 
 func TestPrunedCommonHistory(t *testing.T) {
