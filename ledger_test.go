@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -336,7 +338,19 @@ func TestCircularFundingAndStake(t *testing.T) {
 			t.Fatal("admission")
 		}
 	}
-	f.mine(t, l, f.key)
+	parent := l.View()
+	raw := f.mine(t, l, f.key)
+	var candidate block.Block
+	check(t, candidate.UnmarshalBinary(raw))
+	if len(raw) > block.MaxBlockSize || len(candidate.Body) != block.RewardPaymentCount+4 || len(candidate.Body) > block.MaxTransactionsPerBlock {
+		t.Fatal("unexpected circular template size")
+	}
+	if fees := must(transaction.TotalFees(candidate.Body)); fees != amount("0.00002") {
+		t.Fatal("incorrect template fees", fees)
+	}
+	if r := l.validator.ValidateBytes(parent, raw, f.now); r.Status != validation.Valid || r.View().Tip() != l.View().Tip() {
+		t.Fatal("completed template failed validation", r)
+	}
 	for _, addr := range []state.Address{a, b} {
 		if l.View().Balance(addr) != amount("9.99999") {
 			t.Fatal("circular settlement")
@@ -736,4 +750,543 @@ func TestReservedMaintenance(t *testing.T) {
 		t.Fatal("reserved maintenance did not complete")
 	}
 	check(t, l.MaintenanceError())
+}
+
+func TestLocalSiblingOrder(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		f := setup(t)
+		l := f.open(t, nil)
+		var ids []state.Hash
+		for _, key := range []*identity.PrivateKey{f.key, must(identity.GenerateKey())} {
+			job := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
+			raw, r := l.Complete(job, solve(job.Challenge(), true), key)
+			if r.Status != validation.PendingActivation {
+				t.Fatal(r)
+			}
+			ids = append(ids, state.Hash(raw[:block.HashSize]))
+		}
+		if restart {
+			check(t, l.Close())
+			l = f.open(t, nil)
+		}
+		f.now = 300
+		check(t, l.Process())
+		if l.View().Tip() != ids[0] || l.HasPendingActivation() || len(must(l.Block(ids[1]))) == 0 {
+			t.Fatal("sibling order changed", restart)
+		}
+		check(t, l.Close())
+	}
+}
+
+func TestLocalLostAcknowledgement(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	parent := l.View()
+	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
+	var signed []byte
+	l.queue.SetLocalStore(func(id state.Hash, order uint64, raw []byte) (uint64, error) {
+		signed = bytes.Clone(raw)
+		if _, err := l.db.SaveLocal(id, order, raw); err != nil {
+			return 0, err
+		}
+		return 0, disk.ErrClosed
+	}, l.db.DropLocal, 0)
+	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	if raw != nil || !errors.Is(r.Err, disk.ErrClosed) || r.Status == validation.PendingActivation {
+		t.Fatal("acknowledged an uncertain write")
+	}
+	before := l.db.LocalCandidates()
+	if len(before) != 1 || l.queue.ReadySize(before[0].ID) != 0 {
+		t.Fatal("unexpected queue admission")
+	}
+	l.queue.SetLocalStore(l.db.SaveLocal, l.db.DropLocal, before[0].Order)
+	if retry := l.submit(signed, parent); retry.Status != validation.PendingActivation {
+		t.Fatal(retry)
+	}
+	if after := l.db.LocalCandidates(); len(after) != 1 || after[0] != before[0] {
+		t.Fatal("retry duplicated or reordered the record")
+	}
+	f.now = 300
+	check(t, l.Process())
+	if l.View().Tip() != before[0].ID || l.HasPendingActivation() {
+		t.Fatal("retry did not resolve the candidate")
+	}
+}
+
+func TestDetachedPaymentCapacity(t *testing.T) {
+	for _, scenario := range []string{"space", "expiry", "confirmed", "second fork"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := setup(t)
+			l := f.open(t, nil)
+			keys := []*identity.PrivateKey{f.key, must(identity.GenerateKey())}
+			for _, key := range keys {
+				if r := l.Add(f.withdraw(identity.DeriveAddress(key.PublicKey()))); r.Status != validation.Valid {
+					t.Fatal(r)
+				}
+			}
+			common := f.mine(t, l, f.key)
+			base := *f
+			ctx := transaction.Context{ChainID: f.net.ChainID}
+			until := uint64(20)
+			if scenario == "expiry" {
+				until = 4
+			}
+			var size uint64
+			var payments []*transaction.Transfer
+			for i, key := range keys {
+				tx := must(transaction.NewTransfer(f.now, until, key.PublicKey(), transaction.Recipient{RecipientAddress: state.Address{byte(41 + i)}, Amount: amount("1")}, amount("0.00001")))
+				check(t, ctx.Sign(tx, key))
+				if r := l.Add(tx); r.Status != validation.Valid {
+					t.Fatal(r)
+				}
+				if i == 0 {
+					_, size, _, _ = l.pool.Stats()
+				}
+				payments = append(payments, tx)
+			}
+			detached := f.mine(t, l, f.key)
+			if len(must(l.Transactions())) != 0 {
+				t.Fatal("payments were not mined")
+			}
+			// A new pool with room for exactly one funded transfer.
+			l.mu.Lock()
+			l.pool = mempool.New(l.validator, l.active, size)
+			l.mu.Unlock()
+			fork := func(depth int, payment *transaction.Transfer) {
+				t.Helper()
+				other := base
+				other.cfg.DataDir = t.TempDir()
+				remote := other.open(t, nil)
+				check(t, remote.Adopt([][]byte{common}))
+				if payment != nil {
+					if r := remote.Add(payment); r.Status != validation.Valid {
+						t.Fatal(r)
+					}
+				}
+				producer := must(identity.GenerateKey())
+				var frames [][]byte
+				for range depth {
+					frames = append(frames, other.mine(t, remote, producer))
+				}
+				f.now = other.now
+				check(t, l.Adopt(frames))
+				if l.View().Tip() != remote.View().Tip() {
+					t.Fatal("fork did not activate")
+				}
+			}
+			fork(2, nil)
+			stats := l.ReinsertionStats()
+			if stats.Accepted != 1 || stats.Attempts != 2 || stats.Capacity != 1 || stats.Queued != 1 || stats.Waiting != 1 || stats.WaitingBytes != size {
+				t.Fatal("wrong initial reinsertion", stats)
+			}
+			first, second := payments[0], payments[1]
+			if l.PoolRaw(must(ctx.Hash(first))) == nil {
+				first, second = second, first
+			}
+			if l.PoolRaw(must(ctx.Hash(first))) == nil || l.PoolRaw(must(ctx.Hash(second))) != nil {
+				t.Fatal("wrong admitted set")
+			}
+			// A second visit must not duplicate the capacity reservation.
+			check(t, l.reinsertBlock(l.View(), state.Hash(detached[:block.HashSize]), false))
+			if stats = l.ReinsertionStats(); stats.Coalesced != 1 || stats.Queued != 1 || stats.Waiting != 1 || stats.Duplicates != 1 {
+				t.Fatal("repeated detachment", stats)
+			}
+			switch scenario {
+			case "confirmed":
+				fork(3, second)
+			case "second fork":
+				fork(3, first)
+			default:
+				f.mine(t, l, f.key)
+			}
+			check(t, l.Process())
+			check(t, l.Process())
+			stats = l.ReinsertionStats()
+			if stats.Waiting != 0 || stats.WaitingBytes != 0 || stats.Queued != 1 {
+				t.Fatal("retry retained after resolution", stats)
+			}
+			switch scenario {
+			case "expiry":
+				if stats.Expired != 1 || stats.Discarded != 1 || len(must(l.Transactions())) != 0 {
+					t.Fatal("expired payment recovered", stats)
+				}
+			case "confirmed":
+				if stats.Conflicts != 1 || stats.Discarded != 1 || l.PoolRaw(must(ctx.Hash(second))) != nil || l.PoolRaw(must(ctx.Hash(first))) == nil {
+					t.Fatal("confirmed payment retried", stats)
+				}
+			default:
+				if stats.Accepted != 2 || stats.Recovered != 1 || stats.Discarded != 0 || len(must(l.Transactions())) != 1 || !bytes.Equal(l.PoolRaw(must(ctx.Hash(second))), must(transaction.Marshal(second))) {
+					t.Fatal("missing or repeated payment", stats)
+				}
+			}
+			check(t, l.View().Audit())
+		})
+	}
+}
+
+func TestDetachedPendingFunding(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	tx := f.transfer(state.Address{7}, "0.00001")
+	l.pool.Reinsert(tx, f.now)
+	l.pool.Reinsert(tx, f.now)
+	check(t, l.Process())
+	stats := l.ReinsertionStats()
+	if stats.PendingFunding != 1 || stats.Duplicates != 1 || stats.Attempts != 2 || stats.Queued != 0 || stats.Discarded != 0 {
+		t.Fatal("pending funding was not treated as admission", stats)
+	}
+}
+
+func TestCloseDrainsLedger(t *testing.T) {
+	for _, operation := range []string{"read", "branch", "recovery"} {
+		t.Run(operation, func(t *testing.T) {
+			f := setup(t)
+			f.cfg.TxIndex, f.cfg.AddressIndex = false, false
+			f.now = 300
+			frames := f.history(t, 1, f.key)
+			id := state.Hash(frames[0][:block.HashSize])
+			l := f.open(t, nil)
+			genesis := l.View().Tip()
+			entered, resume := make(chan struct{}), make(chan struct{})
+			done := make(chan error, 1)
+			var once sync.Once
+			pause := func() {
+				once.Do(func() {
+					close(entered)
+					<-resume
+				})
+			}
+			unblock := sync.OnceFunc(func() { close(resume) })
+			switch operation {
+			case "read":
+				// Hold the view lock after admission, before reading Earliest.
+				l.mu.Lock()
+				unblock = sync.OnceFunc(l.mu.Unlock)
+				go func() {
+					if l.NetworkStatus().Tip != genesis {
+						done <- errors.New("admitted status read was interrupted")
+						return
+					}
+					done <- nil
+				}()
+				deadline := time.Now().Add(5 * time.Second)
+				for l.busy.Load() == 0 && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				if l.busy.Load() == 0 {
+					unblock()
+					t.Fatal("read did not enter")
+				}
+				close(entered)
+				id = genesis
+			case "branch":
+				cursor := l.Branch()
+				l.now = func() uint64 { pause(); return f.now }
+				go func() { done <- cursor.Adopt(frames) }()
+			case "recovery":
+				var b block.Block
+				check(t, b.UnmarshalBinary(frames[0]))
+				next := l.validator.ValidateBlock(l.View(), &b, f.now).View()
+				check(t, l.db.Save(&b, l.View(), next))
+				record := must(l.Record(id))
+				check(t, l.Close())
+				pruneFixture(t, f, map[state.Hash]disk.Record{id: record})
+				l = f.open(t, nil)
+				l.SetFetcher(func(hash state.Hash) ([]byte, func(), error) {
+					if hash != id {
+						return nil, nil, disk.ErrMissing
+					}
+					return frames[0], pause, nil
+				})
+				go func() { done <- l.Process() }()
+			}
+			defer unblock()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("operation did not reach the barrier")
+			}
+			cursor := l.Branch()
+			closed := make(chan error, 2)
+			for range 2 {
+				go func() { closed <- l.Close() }()
+			}
+			select {
+			case <-l.Stopping():
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown waited for a worker lock before stopping admission")
+			}
+			if l.busy.Load() != 1 {
+				t.Fatal("nested or missing admission", l.busy.Load())
+			}
+			_, readErr := l.Block(genesis)
+			_, frameErr := l.Frame(genesis)
+			_, usageErr := l.StorageUsage()
+			for _, err := range []error{readErr, frameErr, usageErr, cursor.Adopt(frames), l.Adopt(frames), l.Process(), l.Compare(id), l.Submit(nil).Err} {
+				if !errors.Is(err, disk.ErrClosed) {
+					t.Fatal("accepted new work during shutdown", err)
+				}
+			}
+			select {
+			case err := <-closed:
+				t.Fatal("premature close", err)
+			default:
+			}
+			unblock()
+			select {
+			case err := <-done:
+				check(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("admitted operation did not finish")
+			}
+			for range 2 {
+				select {
+				case err := <-closed:
+					check(t, err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("concurrent close did not finish")
+				}
+			}
+			check(t, l.Close())
+			reopened := f.open(t, nil)
+			if reopened.View().Tip() != id || reopened.HasPendingActivation() || l.busy.Load() != 0 {
+				t.Fatal("shutdown lost or retained work")
+			}
+			check(t, reopened.View().Audit())
+		})
+	}
+}
+
+type admissionBarrier struct {
+	sync.Locker
+	ready, resume chan struct{}
+}
+
+func (g *admissionBarrier) Lock() {
+	close(g.ready)
+	<-g.resume
+	g.Locker.Lock()
+}
+
+func TestAdmissionAcrossPublication(t *testing.T) {
+	f := setup(t)
+	frames := f.history(t, 1, f.key)
+	f.now = 300
+	l := f.open(t, nil)
+	ref := mempool.New(l.validator, l.initial, f.cfg.MempoolMiB*config.MiB)
+	dest := state.Address{17}
+	low := f.transfer(dest, "0.00001")
+	high := f.transfer(dest, "0.00002")
+	first := f.withdraw(state.Address{23})
+	second := f.withdraw(state.Address{24})
+	paid := f.withdraw(identity.DeriveAddress(f.key.PublicKey()))
+	pause := func(tx transaction.Transaction) func() validation.Result {
+		g := &admissionBarrier{l.mu.RLocker(), make(chan struct{}), make(chan struct{})}
+		done := make(chan validation.Result, 1)
+		go func() { done <- l.pool.AddWithLock(tx, f.now, g) }()
+		select {
+		case <-g.ready:
+		case r := <-done:
+			t.Fatal("admission ended before confirmation", r)
+		case <-time.After(5 * time.Second):
+			t.Fatal("confirmation blocked")
+		}
+		release := sync.OnceFunc(func() { close(g.resume) })
+		t.Cleanup(release)
+		return func() validation.Result {
+			release()
+			return <-done
+		}
+	}
+	finishLow := pause(low)
+	finishDuplicate := pause(low)
+	originalHigh := must(transaction.Unmarshal(must(transaction.Marshal(high))))
+	finishHigh := pause(high)
+	finishFirst := pause(first)
+	finishPaid := pause(paid)
+	// The caller's object is no longer needed after preparation.
+	high.Timestamp++
+	check(t, l.Adopt(frames))
+	ref.Rebase(l.View(), nil, f.now)
+	if r := l.Add(second); r.Status != validation.Valid {
+		t.Fatal(r)
+	}
+	if r := finishLow(); r.Status != validation.Valid {
+		t.Fatal("funding not recomputed", r)
+	}
+	if r := finishDuplicate(); r.Status != validation.Duplicate {
+		t.Fatal("duplicate admitted", r)
+	}
+	if r := finishHigh(); r.Status != validation.Valid {
+		t.Fatal("replacement failed", r)
+	}
+	if r := finishFirst(); r.Status != validation.Valid {
+		t.Fatal(r)
+	}
+	if r := finishPaid(); !errors.Is(r.Err, state.ErrHistory) {
+		t.Fatal("withdrawal history not rechecked", r)
+	}
+	for _, tx := range []transaction.Transaction{low, low, originalHigh, first, second, paid} {
+		ref.Add(tx, f.now)
+	}
+	n, used, pending, rev := ref.Stats()
+	if a, b, c, d := l.pool.Stats(); a != n || b != used || c != pending || d != rev {
+		t.Fatal("accounting differs from sequential admission", a, b, c, d, n, used, pending, rev)
+	}
+	want, _, err := ref.Snapshot(l.View().Tip())
+	check(t, err)
+	got := must(l.Transactions())
+	if len(got) != len(want) {
+		t.Fatal("transaction count differs")
+	}
+	for i := range got {
+		if !bytes.Equal(must(transaction.Marshal(got[i])), must(transaction.Marshal(want[i]))) {
+			t.Fatal("transaction or arrival order differs", i)
+		}
+	}
+}
+
+func BenchmarkConcurrentAdmission(b *testing.B) {
+	f := setup(b)
+	l := must(Open(f.cfg, f.net, f.raw, nil, func() uint64 { return 0 }))
+	defer l.Close()
+	if r := l.Add(f.transfer(state.Address{17}, "0.00001")); r.Status != validation.PendingFunding {
+		b.Fatal(r)
+	}
+	// A competing payment exercises verification on every iteration.
+	tx := f.transfer(state.Address{18}, "0.00002")
+	var calls, elapsed [3]atomic.Int64
+	var sequence atomic.Uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			kind := 0
+			switch sequence.Add(1) % 8 {
+			case 0:
+				kind = 2
+			case 1, 3, 5:
+				kind = 1
+			}
+			start := time.Now()
+			switch kind {
+			case 0:
+				if r := l.Add(tx); !errors.Is(r.Err, mempool.ErrConflict) {
+					b.Error(r)
+				}
+			case 1:
+				if _, err := l.Transactions(); err != nil {
+					b.Error(err)
+				}
+			case 2:
+				l.mu.Lock()
+				l.mu.Unlock()
+			}
+			elapsed[kind].Add(time.Since(start).Nanoseconds())
+			calls[kind].Add(1)
+		}
+	})
+	b.StopTimer()
+	for i, metric := range []string{"ns/add", "ns/read", "ns/ledger-lock"} {
+		if n := calls[i].Load(); n > 0 {
+			b.ReportMetric(float64(elapsed[i].Load())/float64(n), metric)
+		}
+	}
+}
+
+func TestMovementPages(t *testing.T) {
+	f := setup(t)
+	main := f.history(t, 4, f.key)
+	side := f.history(t, 5, must(identity.GenerateKey()))
+	f.now = 1500
+	l := f.open(t, nil)
+	check(t, l.Adopt(main))
+	address := state.Address{99}
+	all := must(l.Movements(address))
+	if len(all) != 8 {
+		t.Fatal("expected two reward movements per block", len(all))
+	}
+	for i, loc := range all {
+		if loc.Height != uint64(i/2+1) || loc.Block != must(l.ActiveHash(loc.Height)) || i%2 == 1 && loc.Offset <= all[i-1].Offset {
+			t.Fatal("unexpected height or position", i, loc)
+		}
+	}
+	_, cursor, err := l.MovementsPage(address, nil, 1)
+	check(t, err)
+	if cursor == nil {
+		t.Fatal("missing continuation")
+	}
+	// Index a competing branch without changing the active tip.
+	check(t, l.Adopt(side[:3]))
+	page, _, err := l.MovementsPage(address, cursor, 3)
+	check(t, err)
+	if !slices.Equal(page, all[1:4]) {
+		t.Fatal("side branch changed the active page")
+	}
+	for _, size := range []int{1, 3, disk.MaxMovementsPerPage} {
+		for _, reverse := range []bool{false, true} {
+			read := l.MovementsPage
+			want := slices.Clone(all)
+			if reverse {
+				read = l.LatestMovementsPage
+				slices.Reverse(want)
+			}
+			var after *disk.MovementCursor
+			var got []disk.Location
+			for {
+				part, next, err := read(address, after, size)
+				check(t, err)
+				if len(part) != min(size, len(want)-len(got)) || len(part) == 0 {
+					t.Fatal("short, empty or oversized page", size, len(part))
+				}
+				got = append(got, part...)
+				if next == nil {
+					break
+				}
+				after = next
+			}
+			if !slices.Equal(got, want) {
+				t.Fatal("missing, duplicated or reordered movements", size, reverse)
+			}
+		}
+	}
+	for _, limit := range []int{-1, 0, disk.MaxMovementsPerPage + 1} {
+		if _, _, err := l.MovementsPage(address, nil, limit); !errors.Is(err, disk.ErrMovementLimit) {
+			t.Fatal("invalid page size accepted", limit, err)
+		}
+	}
+	bad := *cursor
+	bad.Offset++
+	if _, _, err := l.MovementsPage(address, &bad, 1); !errors.Is(err, disk.ErrInvalidCursor) {
+		t.Fatal("invalid offset accepted", err)
+	}
+	if _, _, err := l.MovementsPage(state.Address{98}, cursor, 1); !errors.Is(err, disk.ErrInvalidCursor) {
+		t.Fatal("wrong address accepted", err)
+	}
+	if _, _, err := l.LatestMovementsPage(address, cursor, 1); !errors.Is(err, disk.ErrInvalidCursor) {
+		t.Fatal("wrong direction accepted", err)
+	}
+	check(t, l.Adopt(side[3:]))
+	if _, _, err := l.MovementsPage(address, cursor, 3); !errors.Is(err, disk.ErrCursorExpired) {
+		t.Fatal("cursor survived reorganization", err)
+	}
+	got, next, err := l.MovementsPage(address, nil, disk.MaxMovementsPerPage)
+	check(t, err)
+	if next != nil || len(got) != 10 || !slices.Equal(got, must(l.Movements(address))) {
+		t.Fatal("unexpected reorganized history")
+	}
+	for _, loc := range got {
+		if loc.Block != must(l.ActiveHash(loc.Height)) {
+			t.Fatal("detached block returned")
+		}
+	}
+	check(t, l.Close())
+	if _, _, err := l.MovementsPage(address, nil, 1); !errors.Is(err, disk.ErrClosed) {
+		t.Fatal("closed ledger admitted page", err)
+	}
+	f.cfg.AddressIndex = false
+	l = f.open(t, nil)
+	if _, _, err := l.MovementsPage(address, nil, 1); !errors.Is(err, disk.ErrIndex) {
+		t.Fatal("disabled address index accepted page", err)
+	}
 }

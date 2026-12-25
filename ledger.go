@@ -21,11 +21,16 @@ import (
 	"galben.org/node/internal/validation"
 )
 
-// Fetch supplies missing historical bytes, never trusted state.
+// Fetch supplies missing historical bytes, never trusted state. External
+// providers must return on their own or arrange cancellation by their owner.
+// Close waits for callbacks and frame releases. Do not call Close from them.
 type Fetch func(state.Hash) ([]byte, error)
 
 // Publication takes mu before store, queue or pool locks. Network callbacks
 // run without any of these locks and must return an owned frame.
+// Disk access and callbacks require admission. In-memory snapshots remain
+// readable during shutdown. Callbacks must return before Close can finish
+// and must not wait for Close themselves.
 type Ledger struct {
 	mu                 sync.RWMutex
 	cfg                config.Config
@@ -43,15 +48,24 @@ type Ledger struct {
 	busy               atomic.Int32
 	replays, rollbacks atomic.Uint64
 	stop, done         chan struct{}
-	closed, dirty      bool
+	admission          sync.Mutex
+	operations         sync.WaitGroup
+	closeOnce          sync.Once
+	closeErr           error
+	dirty              bool
 	pruneSince         time.Time
 	prunedRevision     uint64
 	interruptions      uint64
 	deferrals          int
 	fetchFrame         func(state.Hash) ([]byte, func(), error)
+	fetchHistory       func(state.Hash, uint64, bool) ([]byte, func(), error)
+	historyResolved    func(state.Hash)
+	historyRevision    uint64
 	issues             map[string]error
 	detached           []detachedBlock
 	retrying           atomic.Bool
+	restoring          atomic.Bool
+	waiting            []disk.LocalCandidate
 	reinsertion        ReinsertionStats
 }
 
@@ -108,7 +122,17 @@ func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, 
 	l.elapsed = time.Now
 	l.issues = make(map[string]error)
 	l.fetch = fetch
-	l.report("recovery", l.recoverPending())
+	l.waiting = db.LocalCandidates()
+	var last uint64
+	if len(l.waiting) != 0 {
+		last = l.waiting[len(l.waiting)-1].Order
+	}
+	l.queue.SetLocalStore(db.SaveLocal, db.DropLocal, last)
+	if len(l.waiting) == 0 {
+		l.report("recovery", l.recoverPending())
+	} else {
+		l.report("recovery", l.Process())
+	}
 	success = true
 	go l.background()
 	return l, nil
@@ -144,6 +168,10 @@ type PruneStats struct {
 }
 
 func (l *Ledger) PruneStats() PruneStats {
+	if !l.begin() {
+		return PruneStats{}
+	}
+	defer l.end()
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	stats := PruneStats{PruneStats: l.db.PruneStats(), Interruptions: l.interruptions}
@@ -158,8 +186,10 @@ func (l *Ledger) PruneStats() PruneStats {
 func (l *Ledger) maintain() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed {
+	select {
+	case <-l.stop:
 		return false
+	default:
 	}
 	if !l.dirty && l.db.PruneRevision() == l.prunedRevision {
 		if err := l.db.CheckPressure(); err != nil {
@@ -224,106 +254,161 @@ func (l *Ledger) report(op string, err error) {
 	}
 }
 
-func (l *Ledger) Close() error {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		<-l.done
-		return nil
+// Only outer operations enter the gate. Internal calls keep their caller's
+// admission through publication and cleanup, even after stop is closed.
+func (l *Ledger) begin() bool {
+	l.admission.Lock()
+	defer l.admission.Unlock()
+	select {
+	case <-l.stop:
+		return false
+	default:
+		l.operations.Add(1)
+		l.busy.Add(1)
+		return true
 	}
-	l.closed = true
-	close(l.stop)
-	err := l.db.Close()
-	l.mu.Unlock()
-	<-l.done
-	return err
+}
+
+func (l *Ledger) end() {
+	l.busy.Add(-1)
+	l.operations.Done()
+}
+
+// Stopping closes when admission ends. Providers can use it to cancel I/O.
+func (l *Ledger) Stopping() <-chan struct{} { return l.stop }
+
+// BeginClose stops admission and maintenance without waiting. The owner
+// must still call Close after cancelling its own network operations.
+func (l *Ledger) BeginClose() {
+	l.admission.Lock()
+	defer l.admission.Unlock()
+	select {
+	case <-l.stop:
+	default:
+		close(l.stop)
+	}
+}
+
+// Close waits outside all worker locks and shares the storage result.
+func (l *Ledger) Close() error {
+	l.BeginClose()
+	l.closeOnce.Do(func() {
+		<-l.done
+		l.operations.Wait()
+		l.closeErr = l.db.Close()
+	})
+	return l.closeErr
 }
 
 func (l *Ledger) View() *state.View { l.mu.RLock(); defer l.mu.RUnlock(); return l.active }
 func (l *Ledger) Block(id state.Hash) ([]byte, error) {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
+	if !l.begin() {
+		return nil, disk.ErrClosed
+	}
+	defer l.end()
 	return l.db.Block(id)
 }
 
 func (l *Ledger) Record(id state.Hash) (disk.Record, error) {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
+	if !l.begin() {
+		return disk.Record{}, disk.ErrClosed
+	}
+	defer l.end()
 	return l.db.Record(id)
 }
 
 func (l *Ledger) ActiveHash(height uint64) (state.Hash, error) {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
+	if !l.begin() {
+		return state.Hash{}, disk.ErrClosed
+	}
+	defer l.end()
 	return l.db.ActiveHash(height)
 }
 
 func (l *Ledger) Movements(a state.Address) ([]disk.Location, error) {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
+	if !l.begin() {
+		return nil, disk.ErrClosed
+	}
+	defer l.end()
 	return l.db.Movements(a)
 }
 
+// MovementsPage returns retained active movements in ascending height and
+// offset order. Use nil initially and restart on disk.ErrCursorExpired.
+func (l *Ledger) MovementsPage(a state.Address, after *disk.MovementCursor, limit int) ([]disk.Location, *disk.MovementCursor, error) {
+	if !l.begin() {
+		return nil, nil, disk.ErrClosed
+	}
+	defer l.end()
+	return l.db.MovementsPage(a, after, limit)
+}
+
+// LatestMovementsPage reads the same retained history newest first.
+func (l *Ledger) LatestMovementsPage(a state.Address, after *disk.MovementCursor, limit int) ([]disk.Location, *disk.MovementCursor, error) {
+	if !l.begin() {
+		return nil, nil, disk.ErrClosed
+	}
+	defer l.end()
+	return l.db.LatestMovementsPage(a, after, limit)
+}
+
 func (l *Ledger) Transaction(id state.ID) (transaction.Transaction, error) {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
+	if !l.begin() {
+		return nil, disk.ErrClosed
+	}
+	defer l.end()
 	return l.db.Transaction(id)
 }
 
 func (l *Ledger) Add(tx transaction.Transaction) validation.Result {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.closed {
+	if !l.begin() {
 		return validation.Result{Err: disk.ErrClosed}
 	}
-	return l.pool.Add(tx, l.now())
+	defer l.end()
+	// Only the final pool mutation must be serialized with publication.
+	return l.pool.AddWithLock(tx, l.now(), l.mu.RLocker())
 }
 
 func (l *Ledger) Transactions() ([]transaction.Transaction, error) {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.closed {
+	if !l.begin() {
 		return nil, disk.ErrClosed
 	}
+	defer l.end()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	items, _, err := l.pool.Snapshot(l.active.Tip())
 	return items, err
 }
 
 func (l *Ledger) Build(pk identity.PublicKey, reward identity.Address, stakes []*transaction.StakeDeposit) (*mining.Job, error) {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.closed {
+	if !l.begin() {
 		return nil, disk.ErrClosed
 	}
+	defer l.end()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	return mining.Build(l.active, l.pool, pk, reward, stakes, l.now())
 }
 
 func (l *Ledger) Refresh(j *mining.Job) bool {
+	if !l.begin() {
+		return true
+	}
+	defer l.end()
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return l.closed || j == nil || j.Refresh(l.active, l.pool, l.now(), l.cfg.MiningRefresh)
+	return j == nil || j.Refresh(l.active, l.pool, l.now(), l.cfg.MiningRefresh)
 }
 
 func (l *Ledger) Complete(job *mining.Job, nonce mining.Nonce, signer block.Signer) ([]byte, validation.Result) {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
+	if !l.begin() {
+		return nil, validation.Result{Err: disk.ErrClosed}
+	}
+	defer l.end()
 	if job == nil {
 		return nil, validation.Result{Err: block.ErrFormat}
 	}
-	l.mu.RLock()
-	parent, closed := l.active, l.closed
-	l.mu.RUnlock()
-	if closed {
-		return nil, validation.Result{Err: disk.ErrClosed}
-	}
+	parent := l.View()
 	raw, err := job.Seal(nonce, parent, signer, l.now())
 	if err != nil {
 		return nil, validation.Result{Err: err}
@@ -335,4 +420,10 @@ func (l *Ledger) Complete(job *mining.Job, nonce mining.Nonce, signer block.Sign
 	return raw, r
 }
 
-func (l *Ledger) StorageUsage() (disk.Usage, error) { return l.db.Usage() }
+func (l *Ledger) StorageUsage() (disk.Usage, error) {
+	if !l.begin() {
+		return disk.Usage{}, disk.ErrClosed
+	}
+	defer l.end()
+	return l.db.Usage()
+}

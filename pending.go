@@ -11,14 +11,22 @@ import (
 	"galben.org/node/internal/validation"
 )
 
-func (l *Ledger) Reserve(h block.Header, id state.Hash) bool { return l.queue.Reserve(h, id) }
-func (l *Ledger) Cancel(h block.Header, id state.Hash)       { l.queue.Cancel(h, id) }
+func (l *Ledger) Reserve(h block.Header, id state.Hash) bool {
+	if !l.begin() {
+		return false
+	}
+	defer l.end()
+	return l.queue.Reserve(h, id)
+}
+func (l *Ledger) Cancel(h block.Header, id state.Hash) { l.queue.Cancel(h, id) }
 
 // Submit queues a candidate. Process is also called by the host on clock
 // boundaries to retry future frames and release eligible siblings.
 func (l *Ledger) Submit(raw []byte) validation.Result {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
+	if !l.begin() {
+		return validation.Result{Err: disk.ErrClosed}
+	}
+	defer l.end()
 	return l.submit(raw, nil)
 }
 
@@ -30,10 +38,6 @@ func (l *Ledger) submit(raw []byte, expected *state.View) validation.Result {
 	var r validation.Result
 	if expected != nil {
 		l.mu.RLock()
-		if l.closed {
-			l.mu.RUnlock()
-			return validation.Result{Err: disk.ErrClosed}
-		}
 		if expected != l.active {
 			l.mu.RUnlock()
 			return validation.Result{Err: state.ErrParent}
@@ -48,12 +52,6 @@ func (l *Ledger) submit(raw []byte, expected *state.View) validation.Result {
 	}
 	if parent == nil && r.Status != validation.MissingContext {
 		return r
-	}
-	l.mu.RLock()
-	closed := l.closed
-	l.mu.RUnlock()
-	if closed {
-		return validation.Result{Err: disk.ErrClosed}
 	}
 
 	if parent == nil {
@@ -83,13 +81,7 @@ func (l *Ledger) submit(raw []byte, expected *state.View) validation.Result {
 }
 
 func (l *Ledger) enqueue(raw []byte) (*state.View, validation.Result) {
-	l.mu.RLock()
-	base, closed := l.active, l.closed
-	l.mu.RUnlock()
-
-	if closed {
-		return nil, validation.Result{Err: disk.ErrClosed}
-	}
+	base := l.View()
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
 		return nil, validation.Result{Err: block.ErrFormat}
 	}
@@ -121,6 +113,23 @@ type retryState struct {
 	err   error
 }
 
+// WakeHistory invalidates only history backoff, including any failed
+// request still in flight when the new source became available.
+func (l *Ledger) WakeHistory() {
+	if !l.begin() {
+		return
+	}
+	defer l.end()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.historyRevision++
+	for id, retry := range l.retries {
+		if errors.Is(retry.err, ErrHistoryPending) {
+			delete(l.retries, id)
+		}
+	}
+}
+
 // Wake a waiting family as soon as its parent is durably available.
 func (l *Ledger) wakeParent(id state.Hash) {
 	l.mu.Lock()
@@ -128,18 +137,75 @@ func (l *Ledger) wakeParent(id state.Hash) {
 	l.mu.Unlock()
 }
 
+// Restore all eligible siblings before Take selects one. Keep only metadata
+// for entries blocked by the clock, missing history or queue pressure.
+func (l *Ledger) restoreLocals() error {
+	if !l.restoring.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer l.restoring.Store(false)
+	var result error
+	retry := l.waiting[:0]
+	for _, c := range l.waiting {
+		done, err := l.restoreLocal(c)
+		if !done {
+			retry = append(retry, c)
+		}
+		result = errors.Join(result, err)
+	}
+	if len(retry) == 0 {
+		retry = nil
+	}
+	l.waiting = retry
+	return result
+}
+
+func (l *Ledger) restoreLocal(c disk.LocalCandidate) (bool, error) {
+	raw, err := l.db.LocalFrame(c.ID)
+	if errors.Is(err, disk.ErrMissing) {
+		// Another path already handed this block to durable fork choice.
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	parent, _, err := l.resolve(l.View(), c.Parent, false)
+	if err != nil {
+		return false, err
+	}
+	r := l.queue.RestoreLocal(parent, raw, c.Order)
+	switch r.Status {
+	case validation.Valid, validation.PendingActivation:
+		l.schedule(c.Parent)
+		return true, nil
+	case validation.PendingValidation:
+		return false, nil
+	case validation.Duplicate:
+		if l.queue.ReadySize(c.ID) != 0 {
+			l.schedule(c.Parent)
+			return true, nil
+		}
+		return false, nil
+	case validation.Invalid:
+		err = l.db.DropLocal(c.ID)
+		return err == nil, errors.Join(r.Err, err)
+	default:
+		return false, r.Err
+	}
+}
+
 func (l *Ledger) Process() error {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
-	l.mu.RLock()
-	if l.closed {
-		l.mu.RUnlock()
+	if !l.begin() {
 		return disk.ErrClosed
 	}
+	defer l.end()
+	l.mu.RLock()
 	l.queue.Sweep()
+	l.mu.RUnlock()
+	err := errors.Join(l.recoverPending(), l.restoreLocals())
+	l.mu.RLock()
 	ids := l.order()
 	l.mu.RUnlock()
-	err := l.recoverPending()
 	l.report("recovery", err)
 	for _, id := range ids {
 		l.mu.Lock()
@@ -150,6 +216,7 @@ func (l *Ledger) Process() error {
 			continue
 		}
 		retry := l.retries[id]
+		revision := l.historyRevision
 		l.mu.Unlock()
 		if l.elapsed().Before(retry.next) {
 			err = errors.Join(err, retry.err)
@@ -158,7 +225,8 @@ func (l *Ledger) Process() error {
 		if e := l.process(id); e != nil {
 			if errors.Is(e, state.ErrContext) && !errors.Is(e, ErrDeferred) {
 				l.mu.Lock()
-				if l.pending[id] != 0 && l.active.Tip() != id {
+				stale := revision != l.historyRevision && errors.Is(e, ErrHistoryPending)
+				if !stale && l.pending[id] != 0 && l.active.Tip() != id {
 					delay := min(time.Minute, max(time.Second, 2*retry.delay))
 					l.retries[id] = retryState{l.elapsed().Add(delay), delay, e}
 				}
@@ -167,6 +235,10 @@ func (l *Ledger) Process() error {
 			err = errors.Join(err, e)
 		}
 	}
+	// Retry owned frames before a missing detached block can delay the cycle.
+	l.mu.RLock()
+	l.pool.RetryReinsertions(l.now())
+	l.mu.RUnlock()
 	l.retryDetached(true)
 	return err
 }
@@ -186,11 +258,24 @@ func (l *Ledger) process(id state.Hash) error {
 	for {
 		r, raw, ok := l.queue.Take(parent)
 		if !ok {
+			// An empty queue also returns a zero Result. Only a definitive
+			// rejection with an error has removed a sibling from the queue.
+			if r.Status == validation.Invalid && r.Err != nil {
+				continue
+			}
+			if r.Err != nil {
+				return r.Err
+			}
 			break
 		}
 		var b block.Block
 		if err = b.UnmarshalBinary(raw); err != nil {
-			l.queue.Discard(state.Hash(raw[:block.HashSize]))
+			hash := state.Hash(raw[:block.HashSize])
+			if e := l.db.DropLocal(hash); e != nil {
+				l.queue.Release(hash)
+				return errors.Join(err, e)
+			}
+			l.queue.Discard(hash)
 			return err
 		}
 		if err = l.db.Save(&b, parent, r.View()); err != nil {

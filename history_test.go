@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 
@@ -160,4 +161,375 @@ func TestCommitBeforeMemoryPublication(t *testing.T) {
 		check(t, l.View().Audit())
 		check(t, l.Close())
 	}
+}
+
+func TestLocalActivationAcrossRestarts(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	f.mine(t, l, f.key)
+	parent := l.View().Tip()
+	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
+	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	if r.Status != validation.PendingActivation {
+		t.Fatal(r)
+	}
+	id := state.Hash(raw[:block.HashSize])
+	records := l.db.LocalCandidates()
+	if len(records) != 1 || records[0].ID != id || records[0].Parent != parent || len(l.db.Pending()) != 0 {
+		t.Fatal("missing local record or premature intent")
+	}
+	order := records[0].Order
+	if got := must(l.db.SaveLocal(id, order+1, raw)); got != order {
+		t.Fatal("retry changed arrival order")
+	}
+	check(t, l.Close())
+	for _, now := range []uint64{0, 300, 599} {
+		f.now = now
+		l = f.open(t, nil)
+		check(t, l.Process())
+		records = l.db.LocalCandidates()
+		if l.View().Tip() != parent || !l.HasPendingActivation() || len(records) != 1 || records[0].Order != order {
+			t.Fatal("lost or activated waiting block", now)
+		}
+		if !bytes.Equal(must(l.db.LocalFrame(id)), raw) || len(l.db.Pending()) != 0 {
+			t.Fatal("waiting frame changed")
+		}
+		if now == 0 && l.queue.ReadySize(id) != 0 {
+			t.Fatal("future frame admitted before validation")
+		}
+		check(t, l.Close())
+	}
+	f.now = 600
+	for range 2 {
+		l = f.open(t, nil)
+		if l.View().Tip() != id || l.HasPendingActivation() || len(l.db.LocalCandidates()) != 0 {
+			t.Fatal("local activation was not consumed exactly once")
+		}
+		check(t, l.View().Audit())
+		check(t, l.Close())
+	}
+}
+
+func TestLocalIntentBeforePublication(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
+	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	if r.Status != validation.PendingActivation {
+		t.Fatal(r)
+	}
+	f.now = 300
+	parent := l.View()
+	next, frame, ok := l.queue.Take(parent)
+	if !ok || !bytes.Equal(frame, raw) {
+		t.Fatal("missing eligible local block")
+	}
+	var b block.Block
+	check(t, b.UnmarshalBinary(frame))
+	check(t, l.db.Save(&b, parent, next.View()))
+	if len(l.db.LocalCandidates()) != 0 || len(l.db.Pending()) != 1 || l.View() != parent {
+		t.Fatal("non-atomic local handoff")
+	}
+	check(t, l.Close())
+	l = f.open(t, nil)
+	if l.View().Tip() != b.Hash || l.HasPendingActivation() {
+		t.Fatal("intent not recovered")
+	}
+}
+
+func TestLocalChangedTip(t *testing.T) {
+	f := setup(t)
+	other := *f
+	other.cfg.DataDir = t.TempDir()
+	remote := other.open(t, nil)
+	sibling := other.mine(t, remote, must(identity.GenerateKey()))
+	l := f.open(t, nil)
+	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
+	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	if r.Status != validation.PendingActivation {
+		t.Fatal(r)
+	}
+	f.now = 300
+	check(t, l.Adopt([][]byte{sibling}))
+	check(t, l.Close())
+	l = f.open(t, nil)
+	if l.View().Tip() != remote.View().Tip() || l.HasPendingActivation() {
+		t.Fatal("equal-work alternative displaced the active tip")
+	}
+	if !bytes.Equal(must(l.Block(state.Hash(raw[:block.HashSize]))), raw) {
+		t.Fatal("local alternative not resolved")
+	}
+}
+
+func TestHistoryHeightAndErrors(t *testing.T) {
+	f := setup(t)
+	f.cfg.TxIndex, f.cfg.AddressIndex = false, false
+	l := f.open(t, nil)
+	raw := f.mine(t, l, f.key)
+	id := l.View().Tip()
+	f.mine(t, l, f.key)
+	record := must(l.Record(id))
+	check(t, l.Close())
+	pruneFixture(t, f, map[state.Hash]disk.Record{id: record})
+	l = f.open(t, nil)
+	base := l.View()
+	disconnected := errors.New("disconnected")
+	calls, held := 0, 0
+	l.SetHistoryFetcher(func(hash state.Hash, height uint64, known bool) ([]byte, func(), error) {
+		calls++
+		if hash != id || !known || height != 1 {
+			t.Fatal("missing local header hint")
+		}
+		held++
+		release := func() { held-- }
+		if calls == 1 {
+			return nil, release, disconnected
+		}
+		return raw, release, nil
+	}, nil)
+	_, _, err := l.body(id)
+	var dep *DependencyError
+	if !errors.Is(err, ErrHistoryPending) || !errors.Is(err, disconnected) || !errors.As(err, &dep) || dep.ID != id || held != 0 || l.View() != base {
+		t.Fatal("lost dependency or permit", err)
+	}
+	got, release, err := l.body(id)
+	check(t, err)
+	if !bytes.Equal(got, raw) || held != 1 {
+		t.Fatal("wrong body or early release")
+	}
+	release()
+	check(t, l.Close())
+	if _, _, err := l.body(id); !errors.Is(err, disk.ErrClosed) || errors.Is(err, ErrHistoryPending) || calls != 2 || held != 0 {
+		t.Fatal("local error triggered a remote request", err)
+	}
+}
+
+func TestHistoryWake(t *testing.T) {
+	a, b := state.Hash{1}, state.Hash{2}
+	l := &Ledger{retries: map[state.Hash]retryState{
+		a: {err: &DependencyError{a, ErrHistoryPending}},
+		b: {err: state.ErrContext},
+	}}
+	l.WakeHistory()
+	if len(l.retries) != 1 || l.retries[b].err != state.ErrContext || l.historyRevision == 0 {
+		t.Fatal("new source did not selectively reset history backoff")
+	}
+}
+
+func TestUncertainForkRecovery(t *testing.T) {
+	for _, outcome := range []string{"absent", "visible"} {
+		t.Run(outcome, func(t *testing.T) {
+			f := setup(t)
+			other := *f
+			other.cfg.DataDir = t.TempDir()
+			remote := other.open(t, nil)
+			l := f.open(t, nil)
+			if r := l.Add(f.withdraw(state.Address{31})); r.Status != validation.Valid {
+				t.Fatal(r)
+			}
+			f.mine(t, l, f.key)
+			base := l.View()
+			parent := remote.View()
+			producer := must(identity.GenerateKey())
+			for i := range 2 {
+				raw := other.mine(t, remote, producer)
+				var b block.Block
+				check(t, b.UnmarshalBinary(raw))
+				next := remote.View()
+				check(t, l.db.Stage(&b, parent, next, i == 1))
+				parent = next
+			}
+			f.now = other.now
+			failure := errors.New("injected activation failure")
+			retry, err := l.commitWith(base, parent, 0, func(previous state.Hash, v *state.View) error {
+				if outcome == "visible" {
+					check(t, l.db.Activate(previous, v))
+				}
+				return errors.Join(disk.ErrUncertain, failure)
+			})
+			if retry || !errors.Is(err, failure) || !errors.Is(l.MaintenanceError(), failure) || l.View() != base || l.ReinsertionStats().Accepted != 0 {
+				t.Fatal("uncertain activation published or lost its diagnostic", err)
+			}
+			if err = l.Process(); !errors.Is(err, disk.ErrClosed) {
+				t.Fatal("admitted work after uncertain activation", err)
+			}
+			check(t, l.Close())
+			want := uint64(0)
+			if outcome == "absent" {
+				want = 1
+			}
+			for range 2 {
+				reopened := f.open(t, nil)
+				check(t, reopened.Process())
+				check(t, reopened.Process())
+				check(t, reopened.MaintenanceError())
+				if reopened.View().Tip() != parent.Tip() || reopened.HasPendingActivation() || uint64(reopened.ReinsertionStats().Accepted) != want || uint64(len(must(reopened.Transactions()))) != want {
+					t.Fatal("incorrect fork replay or repeated payment", reopened.ReinsertionStats())
+				}
+				check(t, reopened.View().Audit())
+				check(t, reopened.Close())
+				want = 0
+			}
+			if !errors.Is(l.MaintenanceError(), failure) {
+				t.Fatal("lost original diagnostic after recovery")
+			}
+		})
+	}
+}
+
+func TestResumeRetainedPath(t *testing.T) {
+	f := setup(t)
+	f.cfg.TxIndex, f.cfg.AddressIndex = false, false
+	main := f.history(t, 5, f.key)
+	side := f.history(t, 4, must(identity.GenerateKey()))
+	f.now = 1500
+	l := f.open(t, nil)
+	check(t, l.Adopt(main))
+	base := l.View()
+	cursor := l.Branch()
+	check(t, cursor.Adopt(side[:3]))
+	last := state.Hash(side[2][:block.HashSize])
+	gap := state.Hash(side[1][:block.HashSize])
+	if id, h, ok := cursor.Resume(); !ok || id != last || h != 3 || l.View() != base || l.HasPendingActivation() {
+		t.Fatal("invalid checkpoint or premature publication")
+	}
+	replays := l.replays.Load()
+	check(t, cursor.Adopt(side[3:]))
+	if l.replays.Load() != replays || l.View() != base {
+		t.Fatal("replayed retained prefix")
+	}
+	last = state.Hash(side[3][:block.HashSize])
+	record := must(l.Record(gap))
+	check(t, l.Close())
+	if _, _, ok := cursor.Resume(); ok {
+		t.Fatal("closed cursor resumed")
+	}
+	pruneFixture(t, f, map[state.Hash]disk.Record{gap: record})
+	requests := map[state.Hash]int{}
+	l = f.open(t, func(id state.Hash) ([]byte, error) {
+		requests[id]++
+		if id == gap {
+			return side[1], nil
+		}
+		return nil, disk.ErrMissing
+	})
+	base = l.View()
+	v, fork, err := l.resolve(base, last, false)
+	check(t, err)
+	cursor = &Branch{l: l, base: base, view: v, fork: fork}
+	if _, _, ok := cursor.Resume(); ok || requests[gap] != 1 || len(requests) != 1 {
+		t.Fatal("pruned interior body treated as retained", requests)
+	}
+	v, fork, err = l.resolve(base, last, true)
+	check(t, err)
+	cursor = &Branch{l: l, base: base, view: v, fork: fork}
+	if id, h, ok := cursor.Resume(); !ok || id != last || h != 4 || requests[gap] != 2 || len(requests) != 1 || l.HasPendingActivation() {
+		t.Fatal("failed to rebuild only missing history", requests)
+	}
+}
+
+func TestHistoryPersistencePrefix(t *testing.T) {
+	f := setup(t)
+	frames := f.history(t, 3, f.key)
+	f.now = 900
+	ref := *f
+	ref.cfg.DataDir = t.TempDir()
+	reference := ref.open(t, nil)
+	cursor := reference.Branch()
+	for _, raw := range frames {
+		check(t, cursor.AdoptFrame(must(disk.DecodeFrame(raw))))
+	}
+	l := f.open(t, nil)
+	root := l.View()
+	parent := root
+	for i, raw := range frames {
+		frame := must(disk.DecodeFrame(raw))
+		next := frame.Validate(l.validator, parent, f.now).View()
+		if next == nil {
+			t.Fatal("invalid history", i)
+		}
+		check(t, l.db.StageFrame(frame, parent, next, i == len(frames)-1))
+		parent = next
+		check(t, l.Close())
+		l = f.open(t, nil)
+		if i < len(frames)-1 && l.View().Tip() != root.Tip() {
+			t.Fatal("incomplete prefix activated")
+		}
+		if len(l.db.Pending()) != 0 {
+			t.Fatal("unexpected pending intent", i)
+		}
+		check(t, l.View().Audit())
+	}
+	if !bytes.Equal(reference.View().Metadata(), l.View().Metadata()) {
+		t.Fatal("recovered history differs from single-block adoption")
+	}
+	for h := uint64(0); h <= reference.View().Height(); h++ {
+		if must(reference.db.ActiveHash(h)) != must(l.db.ActiveHash(h)) {
+			t.Fatal("height mismatch", h)
+		}
+	}
+}
+
+// Run with -bench=BenchmarkHistoryPersistence -benchmem on the target
+// volume (set TMPDIR there). Exclude mining, database setup and teardown.
+// Each sample starts with genesis and adopts the same frames one at a time.
+func BenchmarkHistoryPersistence(b *testing.B) {
+	f := setup(b)
+	const depth = 32
+	frames := f.history(b, depth, f.key)
+	f.now = depth * 300
+	var confirmation, slowest time.Duration
+	var body, undo, syncBody, syncUndo, dirs time.Duration
+	var records, activation, recordPublish, activePublish time.Duration
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		f.cfg.DataDir = b.TempDir()
+		l := must(Open(f.cfg, f.net, f.raw, nil, func() uint64 { return f.now }))
+		cursor := l.Branch()
+		before := l.db.PersistenceStats()
+		b.StartTimer()
+		for _, raw := range frames {
+			start := time.Now()
+			if err := cursor.AdoptFrame(must(disk.DecodeFrame(raw))); err != nil {
+				b.Fatal(err)
+			}
+			if l.View().Tip() != state.Hash(raw[:block.HashSize]) {
+				b.Fatal("block not confirmed")
+			}
+			elapsed := time.Since(start)
+			confirmation += elapsed
+			slowest = max(slowest, elapsed)
+		}
+		b.StopTimer()
+		after := l.db.PersistenceStats()
+		check(b, l.Close())
+		if after.PublishedRecords-before.PublishedRecords != depth || after.PublishedTips-before.PublishedTips != depth ||
+			after.Records-before.Records != depth || after.Activations-before.Activations != depth || after.Builds != before.Builds {
+			b.Fatal("expected one record and one activation per extension")
+		}
+		body += after.Body.Write - before.Body.Write
+		undo += after.Undo.Write - before.Undo.Write
+		syncBody += after.Body.Sync - before.Body.Sync
+		syncUndo += after.Undo.Sync - before.Undo.Sync
+		dirs += after.Body.DirSync - before.Body.DirSync + after.Undo.DirSync - before.Undo.DirSync
+		records += after.Record - before.Record
+		activation += after.Activation - before.Activation
+		recordPublish += after.RecordPublish - before.RecordPublish
+		activePublish += after.ActivePublish - before.ActivePublish
+		b.StartTimer()
+	}
+	blocks := float64(b.N) * depth
+	b.ReportMetric(blocks/b.Elapsed().Seconds(), "blocks/s")
+	b.ReportMetric(float64(confirmation)/blocks, "confirm-ns/block")
+	b.ReportMetric(float64(slowest), "max-confirm-ns")
+	b.ReportMetric(float64(body)/blocks, "body-write-ns/block")
+	b.ReportMetric(float64(undo)/blocks, "undo-write-ns/block")
+	b.ReportMetric(float64(syncBody)/blocks, "body-sync-ns/block")
+	b.ReportMetric(float64(syncUndo)/blocks, "undo-sync-ns/block")
+	b.ReportMetric(float64(dirs)/blocks, "dir-sync-ns/block")
+	b.ReportMetric(float64(records)/blocks, "record-commit-ns/block")
+	b.ReportMetric(float64(activation)/blocks, "activation-commit-ns/block")
+	b.ReportMetric(float64(recordPublish)/blocks, "record-publish-ns/block")
+	b.ReportMetric(float64(activePublish)/blocks, "active-publish-ns/block")
 }

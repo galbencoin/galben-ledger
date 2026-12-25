@@ -29,30 +29,59 @@ func (e *DependencyError) Error() string { return e.Err.Error() }
 func (e *DependencyError) Unwrap() error { return e.Err }
 
 // SetFetcher transfers ownership of a transport permit with each frame.
+// Providers without cancellation must bound their own I/O and release time.
 func (l *Ledger) SetFetcher(fetch func(state.Hash) ([]byte, func(), error)) {
+	if !l.begin() {
+		return
+	}
+	defer l.end()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.fetchFrame = fetch
+	l.fetchHistory, l.historyResolved = nil, nil
+}
+
+// SetHistoryFetcher supplies a local height hint when the header survived
+// pruning. Neither callback runs under the ledger lock. Use Stopping to
+// interrupt downloads or supply a provider that returns independently.
+func (l *Ledger) SetHistoryFetcher(fetch func(state.Hash, uint64, bool) ([]byte, func(), error), resolved func(state.Hash)) {
+	if !l.begin() {
+		return
+	}
+	defer l.end()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.fetchFrame = nil
+	l.fetchHistory, l.historyResolved = fetch, resolved
 }
 
 func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 	release := func() {}
 	raw, err := l.db.Block(id)
+	l.mu.RLock()
+	fetch, history, resolved := l.fetchFrame, l.fetchHistory, l.historyResolved
+	l.mu.RUnlock()
 	if errors.Is(err, disk.ErrMissing) {
-		l.mu.RLock()
-		fetch := l.fetchFrame
-		closed := l.closed
-		l.mu.RUnlock()
-		if closed {
-			return nil, nil, disk.ErrClosed
-		}
-		if fetch != nil {
+		resolved = nil
+		if history != nil {
+			rec, e := l.db.Record(id)
+			if e != nil && !errors.Is(e, disk.ErrMissing) {
+				return nil, nil, e
+			}
+			raw, release, err = history(id, rec.Header.Height, e == nil)
+		} else if fetch != nil {
 			raw, release, err = fetch(id)
 		} else if l.fetch != nil {
 			raw, err = l.fetch(id)
 		}
 		if err != nil {
+			if release != nil {
+				release()
+			}
 			return nil, nil, &DependencyError{id, fmt.Errorf("%w: %w: %x: %w", state.ErrContext, ErrHistoryPending, id, err)}
+		}
+		if release == nil {
+			release = func() {}
 		}
 	}
 	if err != nil {
@@ -61,6 +90,9 @@ func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize || state.Hash(raw[:block.HashSize]) != id {
 		release()
 		return nil, nil, block.ErrHash
+	}
+	if resolved != nil {
+		resolved(id)
 	}
 	return raw, release, nil
 }
@@ -72,11 +104,11 @@ func (l *Ledger) replay(parent *state.View, id state.Hash, save bool) (*state.Vi
 		return nil, err
 	}
 	defer release()
-	var b block.Block
-	if err = b.UnmarshalBinary(raw); err != nil {
+	frame, err := disk.DecodeFrame(raw)
+	if err != nil {
 		return nil, err
 	}
-	r := l.validator.ValidateBlock(parent, &b, l.now())
+	r := frame.Validate(l.validator, parent, l.now())
 	if r.Err != nil {
 		return nil, r.Err
 	}
@@ -84,7 +116,7 @@ func (l *Ledger) replay(parent *state.View, id state.Hash, save bool) (*state.Vi
 		return nil, ErrDeferred
 	}
 	if save {
-		if err = l.db.Stage(&b, parent, r.View(), false); err != nil {
+		if err = l.db.StageFrame(frame, parent, r.View(), false); err != nil {
 			return nil, err
 		}
 		l.wakeParent(id)
@@ -103,8 +135,8 @@ func (l *Ledger) ancestor(base *state.View, height uint64) (*state.View, error) 
 			return nil, err
 		}
 		header, ok := v.Header(v.Height())
-		if !ok {
-			return nil, state.ErrContext
+		if !ok || header.Height != v.Height() {
+			return nil, fmt.Errorf("read rollback header at height %d: %w", v.Height(), state.ErrContext)
 		}
 		l.rollbacks.Add(1)
 		v, err = v.Undo(data)
@@ -134,10 +166,14 @@ func (l *Ledger) ancestor(base *state.View, height uint64) (*state.View, error) 
 
 func viewHash(base *state.View, height uint64) (state.Hash, error) {
 	h, ok := base.Header(height)
-	if !ok {
-		return state.Hash{}, state.ErrContext
+	if !ok || h.Height != height {
+		return state.Hash{}, fmt.Errorf("read branch header at height %d: %w", height, state.ErrContext)
 	}
-	return h.Hash()
+	id, err := h.Hash()
+	if err != nil {
+		return state.Hash{}, fmt.Errorf("hash branch header at height %d: %w", height, err)
+	}
+	return id, nil
 }
 
 // resolve rebuilds the exact branch from its common ancestor without
@@ -190,9 +226,12 @@ func (l *Ledger) resolve(base *state.View, id state.Hash, save bool) (*state.Vie
 	}
 }
 
-func rank(v *state.View, active bool) chain.Rank {
-	h, _ := v.Header(v.Height())
-	return chain.Rank{Work: v.Work(), Height: v.Height(), Parent: h.PreviousBlockHash, Active: active}
+func activeRank(v *state.View) (chain.Rank, error) {
+	h, ok := v.Header(v.Height())
+	if !ok || h.Height != v.Height() {
+		return chain.Rank{}, fmt.Errorf("read active header at height %d: %w", v.Height(), state.ErrContext)
+	}
+	return chain.Rank{Work: v.Work(), Height: h.Height, Parent: h.PreviousBlockHash, Active: true}, nil
 }
 
 func (l *Ledger) publish(base, v *state.View, fork uint64) error {
@@ -204,31 +243,47 @@ func (l *Ledger) publish(base, v *state.View, fork uint64) error {
 }
 
 func (l *Ledger) commit(base, v *state.View, fork uint64) (bool, error) {
+	return l.commitWith(base, v, fork, l.db.Activate)
+}
+
+func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(state.Hash, *state.View) error) (bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed {
-		return false, disk.ErrClosed
+	if err := l.issues["activation"]; err != nil {
+		return false, err
 	}
 	if base != l.active {
 		return false, state.ErrParent
 	}
 	h, ok := v.Header(v.Height())
-	if !ok {
-		return false, state.ErrContext
+	if !ok || h.Height != v.Height() {
+		return false, fmt.Errorf("read candidate header at height %d: %w", v.Height(), state.ErrContext)
 	}
 	if h.ActivationTimestamp > l.now() {
 		return false, ErrDeferred
 	}
-	genesis, ok := v.Header(0)
-	root, err := genesis.Hash()
-	if !ok || err != nil || root != l.initial.Tip() || root != v.Config().GenesisBlockHash {
+	root, err := viewHash(v, 0)
+	if err != nil {
+		return false, err
+	}
+	if root != l.initial.Tip() || root != v.Config().GenesisBlockHash {
 		return false, state.ErrParent
 	}
 	old := l.active
-	if !chain.Better(rank(v, false), rank(old, true)) {
+	current, err := activeRank(old)
+	if err != nil {
+		return false, err
+	}
+	candidate := chain.Rank{Work: v.Work(), Height: h.Height, Parent: h.PreviousBlockHash}
+	if !chain.Better(candidate, current) {
 		return false, l.db.Resolve(v.Tip())
 	}
-	if err := l.db.Activate(old.Tip(), v); err != nil {
+	if err := activate(old.Tip(), v); err != nil {
+		if errors.Is(err, disk.ErrUncertain) {
+			l.issues["activation"] = err
+			// Close waits for this operation. Only stop admission here.
+			l.BeginClose()
+		}
 		return false, err
 	}
 	l.active = v
@@ -256,15 +311,15 @@ func (l *Ledger) commit(base, v *state.View, fork uint64) (bool, error) {
 	return len(l.detached) > 0, nil
 }
 
-// ReinsertionStats counts individual attempts, including retries.
 type ReinsertionStats struct {
-	Accepted, Duplicates, Expired, Conflicts, PendingFunding, Capacity, ReadErrors, Unexpected uint64
+	mempool.ReinsertionStats
+	ReadErrors uint64
 }
 
 func (l *Ledger) ReinsertionStats() ReinsertionStats {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return l.reinsertion
+	return ReinsertionStats{ReinsertionStats: l.pool.ReinsertionStats(), ReadErrors: l.reinsertion.ReadErrors}
 }
 
 type detachedBlock struct {
@@ -342,45 +397,21 @@ func (l *Ledger) reinsertBlock(v *state.View, id state.Hash, remote bool) error 
 	if err = b.Verify(v.Config().ChainID); err != nil {
 		return err
 	}
-	var counts ReinsertionStats
-	defer func() {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		l.reinsertion.Accepted += counts.Accepted
-		l.reinsertion.Duplicates += counts.Duplicates
-		l.reinsertion.Expired += counts.Expired
-		l.reinsertion.Conflicts += counts.Conflicts
-		l.reinsertion.PendingFunding += counts.PendingFunding
-		l.reinsertion.Capacity += counts.Capacity
-		l.reinsertion.Unexpected += counts.Unexpected
-	}()
 	for _, tx := range b.Body[2:] {
 		if tx.TypeCode() == transaction.TypeStakeDeposit {
 			continue
 		}
 		l.mu.RLock()
-		if l.closed || l.active != v {
+		if err := l.issues["activation"]; err != nil {
+			l.mu.RUnlock()
+			return err
+		}
+		if l.active != v {
 			l.mu.RUnlock()
 			return state.ErrParent
 		}
-		r := l.pool.Add(tx, l.now())
+		l.pool.Reinsert(tx, l.now())
 		l.mu.RUnlock()
-		switch {
-		case r.Status == validation.Valid:
-			counts.Accepted++
-		case r.Status == validation.Duplicate:
-			counts.Duplicates++
-		case r.Status == validation.PendingFunding:
-			counts.PendingFunding++
-		case r.Status == validation.ResourceLimit:
-			counts.Capacity++
-		case errors.Is(r.Err, transaction.ErrValidity):
-			counts.Expired++
-		case errors.Is(r.Err, state.ErrHistory) || errors.Is(r.Err, state.ErrReserve) || errors.Is(r.Err, mempool.ErrConflict):
-			counts.Conflicts++
-		default:
-			counts.Unexpected++
-		}
 	}
 	return nil
 }
@@ -394,7 +425,45 @@ type Branch struct {
 	validated  uint64
 }
 
+// A cursor holds no admission between pages. Each Adopt joins independently.
 func (l *Ledger) Branch() *Branch { return &Branch{l: l} }
+
+// Resume returns a locator anchor only for the exact active view and a
+// still-linked, retained side path. It never stages or publishes a prefix.
+func (c *Branch) Resume() (state.Hash, uint64, bool) {
+	// Callers probing availability only cannot use an unreadable anchor.
+	id, height, ok, err := c.ResumeChecked()
+	return id, height, ok && err == nil
+}
+
+// ResumeChecked distinguishes an obsolete cursor from a failed anchor read.
+func (c *Branch) ResumeChecked() (state.Hash, uint64, bool, error) {
+	l := c.l
+	if c.view == nil {
+		return state.Hash{}, 0, false, nil
+	}
+	if !l.begin() {
+		return state.Hash{}, 0, false, disk.ErrClosed
+	}
+	defer l.end()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.active != c.base {
+		return state.Hash{}, 0, false, nil
+	}
+	ancestor, err := viewHash(c.base, c.fork)
+	if err != nil {
+		return state.Hash{}, 0, false, err
+	}
+	common, err := viewHash(c.view, c.fork)
+	if err != nil {
+		return state.Hash{}, 0, false, err
+	}
+	if common != ancestor || !l.db.RetainedPath(c.view.Tip(), c.view.Height(), ancestor, c.fork) {
+		return state.Hash{}, 0, false, nil
+	}
+	return c.view.Tip(), c.view.Height(), true, nil
+}
 
 // Adopt evaluates a contiguous historical branch as one unit. Individual
 // validated records may survive interruption, but the active tip changes once.
@@ -403,37 +472,51 @@ func (l *Ledger) Adopt(frames [][]byte) error {
 }
 
 func (c *Branch) Adopt(frames [][]byte) error {
+	return c.adopt(len(frames), func(i int) (*disk.Frame, error) {
+		return disk.DecodeFrame(frames[i])
+	})
+}
+
+// AdoptFrame borrows a decoded download for this call only. The cursor
+// retains the resulting view, never the frame or a transport permit.
+func (c *Branch) AdoptFrame(frame *disk.Frame) error {
+	return c.adopt(1, func(int) (*disk.Frame, error) {
+		if frame == nil {
+			return nil, block.ErrFormat
+		}
+		return frame, nil
+	})
+}
+
+func (c *Branch) adopt(count int, get func(int) (*disk.Frame, error)) error {
 	l := c.l
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
-	l.mu.RLock()
-	base, closed := l.active, l.closed
-	l.mu.RUnlock()
-	if closed {
+	if !l.begin() {
 		return disk.ErrClosed
 	}
-	if len(frames) == 0 {
+	defer l.end()
+	base := l.View()
+	if count == 0 {
 		return block.ErrFormat
 	}
 	var v *state.View
 	var fork uint64
-	for i, raw := range frames {
-		var b block.Block
-		if err := b.UnmarshalBinary(raw); err != nil {
+	for i := range count {
+		frame, err := get(i)
+		if err != nil {
 			return err
 		}
 		if i == 0 {
-			var err error
-			if c.base == base && c.view != nil && c.view.Tip() == b.Header.PreviousBlockHash {
+			h := frame.Header()
+			if c.base == base && c.view != nil && c.view.Tip() == h.PreviousBlockHash {
 				v, fork = c.view, c.fork
 			} else {
-				v, fork, err = l.resolve(base, b.Header.PreviousBlockHash, true)
+				v, fork, err = l.resolve(base, h.PreviousBlockHash, true)
 			}
 			if err != nil {
 				return err
 			}
 		}
-		r := l.validator.ValidateBlock(v, &b, l.now())
+		r := frame.Validate(l.validator, v, l.now())
 		if r.Err != nil {
 			return r.Err
 		}
@@ -441,12 +524,12 @@ func (c *Branch) Adopt(frames [][]byte) error {
 			return ErrDeferred
 		}
 		c.validated++
-		if err := l.db.Stage(&b, v, r.View(), i == len(frames)-1); err != nil {
+		if err := l.db.StageFrame(frame, v, r.View(), i == count-1); err != nil {
 			return err
 		}
 		l.mu.Lock()
 		l.dirty = true
-		delete(l.retries, b.Hash)
+		delete(l.retries, frame.Hash())
 		l.mu.Unlock()
 		v = r.View()
 	}
@@ -474,15 +557,25 @@ func (l *Ledger) Compare(id state.Hash) error {
 }
 
 func (l *Ledger) CompareTip(id state.Hash) (Comparison, error) {
-	l.busy.Add(1)
-	defer l.busy.Add(-1)
+	if !l.begin() {
+		return Comparison{}, disk.ErrClosed
+	}
+	defer l.end()
+	return l.compareTip(id)
+}
+
+func (l *Ledger) compareTip(id state.Hash) (Comparison, error) {
 	base := l.View()
 	rec, err := l.db.Record(id)
 	if err != nil {
 		return Comparison{}, err
 	}
+	current, err := activeRank(base)
+	if err != nil {
+		return Comparison{}, err
+	}
 	candidate := chain.Rank{Work: rec.AccumulatedWork(), Height: rec.Header.Height}
-	c := Comparison{Height: rec.Header.Height, Known: true, Better: chain.Better(candidate, rank(base, true))}
+	c := Comparison{Height: rec.Header.Height, Known: true, Better: chain.Better(candidate, current)}
 	if !c.Better {
 		return c, l.db.Resolve(id)
 	}
@@ -496,8 +589,11 @@ func (l *Ledger) CompareTip(id state.Hash) (Comparison, error) {
 func (l *Ledger) recoverPending() error {
 	var result error
 	for _, id := range l.db.Pending() {
-		if err := l.Compare(id); err != nil {
+		if _, err := l.compareTip(id); err != nil {
 			result = errors.Join(result, fmt.Errorf("%x: %w", id, err))
+			if errors.Is(err, disk.ErrUncertain) {
+				break
+			}
 		}
 	}
 	return result
