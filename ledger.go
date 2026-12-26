@@ -4,6 +4,7 @@ package ledger
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -71,6 +72,10 @@ type Ledger struct {
 }
 
 func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, clock func() uint64) (*Ledger, error) {
+	return OpenWithLogger(c, net, raw, fetch, clock, nil)
+}
+
+func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, clock func() uint64, logger *slog.Logger) (*Ledger, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -78,7 +83,7 @@ func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, 
 	if err != nil {
 		return nil, err
 	}
-	db, err := disk.Open(c, net)
+	db, err := disk.OpenWithLogger(c, net, logger)
 	if err != nil {
 		return nil, err
 	}
