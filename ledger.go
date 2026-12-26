@@ -134,6 +134,9 @@ func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, 
 	} else {
 		l.report("recovery", l.Process())
 	}
+	if err = db.PersistenceError(); err != nil {
+		return nil, err
+	}
 	success = true
 	go l.background()
 	return l, nil
@@ -187,6 +190,7 @@ func (l *Ledger) PruneStats() PruneStats {
 func (l *Ledger) maintain() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	defer l.stopOnPersistenceError()
 	select {
 	case <-l.stop:
 		return false
@@ -238,9 +242,9 @@ func (l *Ledger) maintain() bool {
 func (l *Ledger) MaintenanceError() error {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	var result error
+	result := l.db.PersistenceError()
 	if err := l.db.LocalLimitError(); err != nil {
-		result = fmt.Errorf("local recovery: %w", err)
+		result = errors.Join(result, fmt.Errorf("local recovery: %w", err))
 	}
 	for op, e := range l.issues {
 		result = errors.Join(result, fmt.Errorf("%s: %w", op, e))
@@ -261,6 +265,9 @@ func (l *Ledger) report(op string, err error) {
 // Only outer operations enter the gate. Internal calls keep their caller's
 // admission through publication and cleanup, even after stop is closed.
 func (l *Ledger) begin() bool {
+	if l.stopOnPersistenceError() {
+		return false
+	}
 	l.admission.Lock()
 	defer l.admission.Unlock()
 	select {
@@ -274,8 +281,18 @@ func (l *Ledger) begin() bool {
 }
 
 func (l *Ledger) end() {
+	l.stopOnPersistenceError()
 	l.busy.Add(-1)
 	l.operations.Done()
+}
+
+// Any uncertain durable write, not only an activation, ends admission.
+func (l *Ledger) stopOnPersistenceError() bool {
+	if l.db == nil || l.db.PersistenceError() == nil {
+		return false
+	}
+	l.BeginClose()
+	return true
 }
 
 // Stopping closes when admission ends. Providers can use it to cancel I/O.
