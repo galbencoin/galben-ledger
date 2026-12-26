@@ -813,6 +813,172 @@ func TestLocalLostAcknowledgement(t *testing.T) {
 	}
 }
 
+func TestLocalLostAcknowledgementRecovery(t *testing.T) {
+	for _, scenario := range []string{"automatic", "before write", "siblings", "remote retry", "immediate sibling", "intent"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := setup(t)
+			l := f.open(t, nil)
+			parent := l.View()
+			job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
+			var signed []byte
+			lost := errors.New("local acknowledgement lost")
+			l.queue.SetLocalStore(func(id state.Hash, order uint64, raw []byte) (uint64, error) {
+				signed = bytes.Clone(raw)
+				if scenario != "before write" {
+					if _, err := l.db.SaveLocal(id, order, raw); err != nil {
+						return 0, err
+					}
+				}
+				return 0, lost
+			}, l.db.DropLocal, 0)
+			raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+			if raw != nil || !errors.Is(r.Err, lost) {
+				t.Fatal("acknowledged failed publication", r)
+			}
+			id := state.Hash(signed[:block.HashSize])
+			if l.queue.ReadySize(id) != 0 {
+				t.Fatal("failed publication entered queue")
+			}
+			l.queue.SetLocalStore(l.db.SaveLocal, l.db.DropLocal, 0)
+			if scenario == "before write" {
+				if l.HasPendingActivation() {
+					t.Fatal("created a phantom candidate")
+				}
+				f.now = 300
+				check(t, l.Process())
+				if l.View() != parent || l.HasPendingActivation() {
+					t.Fatal("recovered a candidate that was not persisted")
+				}
+				check(t, l.MaintenanceError())
+				return
+			}
+			records := l.db.LocalCandidates()
+			if len(records) != 1 || records[0].ID != id || !l.HasPendingActivation() {
+				t.Fatal("missing durable candidate")
+			}
+			var alternative []byte
+			if scenario == "siblings" || scenario == "remote retry" {
+				key := must(identity.GenerateKey())
+				job = must(l.Build(key.PublicKey(), identity.Address{99}, nil))
+				other, r := l.Complete(job, solve(job.Challenge(), true), key)
+				if r.Status != validation.PendingActivation || len(other) == 0 {
+					t.Fatal(r)
+				}
+				alternative = other
+				if scenario == "remote retry" {
+					if r := l.Submit(signed); r.Status != validation.PendingActivation {
+						t.Fatal(r)
+					}
+				}
+			}
+			if scenario == "immediate sibling" {
+				key := must(identity.GenerateKey())
+				job = must(l.Build(key.PublicKey(), identity.Address{99}, nil))
+				alternative = must(job.Seal(solve(job.Challenge(), true), parent, key, f.now))
+				f.now = 300
+				if r := l.Submit(alternative); r.Status != validation.Valid || l.View().Tip() != id {
+					t.Fatal("immediate submission bypassed earlier durable candidate", r)
+				}
+			}
+			if scenario == "intent" {
+				f.now = 300
+				var b block.Block
+				check(t, b.UnmarshalBinary(signed))
+				r := l.validator.ValidateBytes(parent, signed, f.now)
+				if r.Status != validation.Valid {
+					t.Fatal(r)
+				}
+				check(t, l.db.Save(&b, parent, r.View()))
+				if len(l.db.LocalCandidates()) != 0 || len(l.db.Pending()) != 1 {
+					t.Fatal("handoff did not publish one intent")
+				}
+			} else if scenario == "automatic" {
+				// Reconcile even before activation, without re-sending the frame.
+				check(t, l.Process())
+				if l.queue.ReadySize(id) == 0 || l.View() != parent || l.db.LocalCandidates()[0] != records[0] {
+					t.Fatal("candidate was not restored at its original order")
+				}
+			}
+			f.now = 300
+			for range 3 {
+				check(t, l.Process())
+			}
+			if l.View().Tip() != id || l.HasPendingActivation() || len(l.db.LocalCandidates()) != 0 || len(l.db.Pending()) != 0 {
+				t.Fatal("candidate not resolved without restart")
+			}
+			if !bytes.Equal(must(l.Block(id)), signed) {
+				t.Fatal("recovered frame changed")
+			}
+			if alternative != nil && !bytes.Equal(must(l.Block(state.Hash(alternative[:block.HashSize]))), alternative) {
+				t.Fatal("lost sibling during recovery")
+			}
+			check(t, l.MaintenanceError())
+			check(t, l.View().Audit())
+		})
+	}
+}
+
+// A new durable record may appear after a reconciliation snapshot. The next
+// Process must see the newer revision even if the previous scan succeeded.
+func TestLocalReconciliationRevision(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	parent := l.View()
+	var frames [][]byte
+	for range 2 {
+		key := must(identity.GenerateKey())
+		job := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
+		frames = append(frames, must(job.Seal(solve(job.Challenge(), true), parent, key, f.now)))
+	}
+	first, second := state.Hash(frames[0][:block.HashSize]), state.Hash(frames[1][:block.HashSize])
+	must(l.db.SaveLocal(first, 1, frames[0]))
+	revision, records := l.db.LocalCandidatesSince(0)
+	if len(records) != 1 || records[0].ID != first {
+		t.Fatal("missing first revision")
+	}
+	if current, unchanged := l.db.LocalCandidatesSince(revision); current != revision || unchanged != nil {
+		t.Fatal("unchanged revision enumerated records")
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	l.queue.SetHistoryProtector(func(id state.Hash) (func(), error) {
+		close(started)
+		<-release
+		return l.db.ProtectHistory(id)
+	})
+	done := make(chan error, 1)
+	go func() { done <- l.Process() }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recovery did not reach queue admission")
+	}
+	must(l.db.SaveLocal(second, 2, frames[1]))
+	unblock()
+	check(t, <-done)
+	l.queue.SetHistoryProtector(l.db.ProtectHistory)
+	if l.queue.ReadySize(first) == 0 || l.queue.ReadySize(second) != 0 {
+		t.Fatal("unexpected initial snapshot")
+	}
+	check(t, l.Process())
+	if l.queue.ReadySize(second) == 0 {
+		t.Fatal("lost revision published during recovery")
+	}
+	f.now = 300
+	check(t, l.Process())
+	if l.View().Tip() != first || l.HasPendingActivation() {
+		t.Fatal("reconciliation changed arrival order")
+	}
+	current, empty := l.db.LocalCandidatesSince(revision)
+	if current == revision || len(empty) != 0 {
+		t.Fatal("durable handoff did not change revision")
+	}
+	check(t, l.Process())
+	check(t, l.MaintenanceError())
+}
+
 func TestDetachedPaymentCapacity(t *testing.T) {
 	for _, scenario := range []string{"space", "expiry", "confirmed", "second fork"} {
 		t.Run(scenario, func(t *testing.T) {

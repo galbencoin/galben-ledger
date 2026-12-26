@@ -74,6 +74,11 @@ func (l *Ledger) submit(raw []byte, expected *state.View) validation.Result {
 	}
 	l.schedule(parent.Tip())
 	if r.Status == validation.Valid {
+		// An earlier durable sibling may have lost its queue acknowledgement.
+		// Reconcile before the immediate path selects an eligible candidate.
+		if err := l.restoreLocals(true); err != nil {
+			l.report("recovery", err)
+		}
 		if err := l.process(parent.Tip()); err != nil {
 			return validation.Result{Status: validation.MissingContext, Err: err}
 		}
@@ -140,11 +145,20 @@ func (l *Ledger) wakeParent(id state.Hash) {
 
 // Restore eligible siblings in priority order when capacity is reduced.
 // Keep only metadata for entries blocked by time, history or queue pressure.
-func (l *Ledger) restoreLocals() error {
+func (l *Ledger) restoreLocals(changedOnly bool) error {
 	if !l.restoring.CompareAndSwap(false, true) {
 		return nil
 	}
 	defer l.restoring.Store(false)
+	// A synced local record can exist even when queue admission returned an
+	// error. The store revision also changes on the atomic L-to-J handoff.
+	// Retain retries when unchanged; replace metadata only on a new revision.
+	if revision, candidates := l.db.LocalCandidatesSince(l.waitingRevision); revision != l.waitingRevision {
+		l.waitingRevision, l.waiting = revision, candidates
+	} else if changedOnly {
+		// Leave existing time/history retries to periodic processing.
+		return nil
+	}
 	var result error
 	over := l.db.LocalLimitError() != nil
 	now := l.now()
@@ -181,7 +195,7 @@ func (l *Ledger) restoreLocals() error {
 			retry = append(retry, c)
 			continue
 		}
-		if l.queue.ReadySize(c.ID) != 0 {
+		if l.queue.ReconcileLocal(c.ID, c.Order) {
 			l.schedule(c.Parent)
 			continue
 		}
@@ -229,7 +243,7 @@ func (l *Ledger) restoreLocal(c disk.LocalCandidate) (bool, error) {
 	case validation.PendingValidation, validation.ResourceLimit:
 		return false, nil
 	case validation.Duplicate:
-		if l.queue.ReadySize(c.ID) != 0 {
+		if l.queue.ReconcileLocal(c.ID, c.Order) {
 			l.schedule(c.Parent)
 			return true, nil
 		}
@@ -250,7 +264,7 @@ func (l *Ledger) Process() error {
 	l.mu.RLock()
 	l.queue.Sweep()
 	l.mu.RUnlock()
-	err := errors.Join(l.recoverPending(), l.restoreLocals())
+	err := errors.Join(l.recoverPending(), l.restoreLocals(false))
 	l.mu.RLock()
 	ids := l.order()
 	l.mu.RUnlock()

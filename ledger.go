@@ -66,6 +66,7 @@ type Ledger struct {
 	retrying           atomic.Bool
 	restoring          atomic.Bool
 	waiting            []disk.LocalCandidate
+	waitingRevision    uint64
 	reinsertion        ReinsertionStats
 }
 
@@ -122,7 +123,7 @@ func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, 
 	l.elapsed = time.Now
 	l.issues = make(map[string]error)
 	l.fetch = fetch
-	l.waiting = db.LocalCandidates()
+	l.waitingRevision, l.waiting = db.LocalCandidatesSince(0)
 	var last uint64
 	if len(l.waiting) != 0 {
 		last = l.waiting[len(l.waiting)-1].Order
