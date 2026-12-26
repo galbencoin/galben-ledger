@@ -56,7 +56,7 @@ func setup(t testing.TB) *fixture {
 	sk := must(identity.GenerateKey())
 	id := block.ChainID{1}
 	g := must(genesis.CreateGenesisBlock(id, 0, sk))
-	net := must(protocol.NewTestNetwork(id, g.Hash))
+	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: id, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	net.Consensus.BaseDifficulty = 2
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true"}))
 	ctx := g.Header.Context(id)
@@ -70,11 +70,11 @@ func (f *fixture) open(t *testing.T, fetch Fetch) *Ledger {
 }
 
 func (f *fixture) withdraw(a state.Address) *transaction.GenesisWithdrawal {
-	return must(transaction.NewGenesisWithdrawal(0, 20, f.source, transaction.Recipient{RecipientAddress: a, Amount: amount("10")}))
+	return must(transaction.NewGenesisWithdrawal(0, 20, f.source, transaction.Recipient{RecipientAddress: a, Amount: amount("0.1")}))
 }
 
 func (f *fixture) transfer(a state.Address, fee string) *transaction.Transfer {
-	x := must(transaction.NewTransfer(0, 20, f.key.PublicKey(), transaction.Recipient{RecipientAddress: a, Amount: amount("9")}, amount(fee)))
+	x := must(transaction.NewTransfer(0, 20, f.key.PublicKey(), transaction.Recipient{RecipientAddress: a, Amount: amount("0.09")}, amount(fee)))
 	ctx := transaction.Context{ChainID: f.net.ChainID}
 	if err := ctx.Sign(x, f.key); err != nil {
 		panic(err)
@@ -107,7 +107,7 @@ func (f *fixture) mine(t *testing.T, l *Ledger, key *identity.PrivateKey) []byte
 	if l.View() != before {
 		t.Fatal("early activation")
 	}
-	f.now += 300
+	f.now += block.MinimumBlockInterval
 	check(t, l.Process())
 	if l.View().Tip() != state.Hash(raw[:64]) {
 		t.Fatal("activation")
@@ -136,7 +136,7 @@ func TestPoolMiningRestart(t *testing.T) {
 	if l.Add(wd).Status != validation.Valid {
 		t.Fatal("withdrawal")
 	}
-	f.now = 10
+	f.now = uint64(f.cfg.MiningRefresh / time.Second)
 	if !l.Refresh(first) {
 		t.Fatal("refresh")
 	}
@@ -151,7 +151,7 @@ func TestPoolMiningRestart(t *testing.T) {
 	if l.Add(high).Status != validation.Invalid || len(must(l.Transactions())) != 0 {
 		t.Fatal("replay")
 	}
-	if l.View().Balance(dest) != amount("9") || l.View().Balance(sender) != amount("0.99998") {
+	if l.View().Balance(dest) != amount("0.09") || l.View().Balance(sender) != amount("0.00998") {
 		t.Fatal("net settlement")
 	}
 	ctx := transaction.Context{ChainID: f.net.ChainID}
@@ -180,7 +180,7 @@ func TestPoolMiningRestart(t *testing.T) {
 		t.Fatal("restart or tail recovery")
 	}
 	check(t, l.View().Audit())
-	if l.View().Balance(dest) != amount("9") {
+	if l.View().Balance(dest) != amount("0.09") {
 		t.Fatal("lost balance")
 	}
 	check(t, l.Close())
@@ -240,7 +240,7 @@ func TestDeepForkAndRecovery(t *testing.T) {
 	if must(l.Record(id)).Header.Height != 1 {
 		t.Fatal("lost header")
 	}
-	f.now = 1800
+	f.now = 6 * block.MinimumBlockInterval
 	if err := l.Adopt(frames[1:]); !errors.Is(err, state.ErrContext) || l.View() != old {
 		t.Fatal("missing history", err)
 	}
@@ -332,7 +332,7 @@ func TestCircularFundingAndStake(t *testing.T) {
 		key  *identity.PrivateKey
 		dest state.Address
 	}{{f.key, b}, {other, a}} {
-		x := must(transaction.NewTransfer(0, 20, pair.key.PublicKey(), transaction.Recipient{RecipientAddress: pair.dest, Amount: amount("20")}, amount("0.00001")))
+		x := must(transaction.NewTransfer(0, 20, pair.key.PublicKey(), transaction.Recipient{RecipientAddress: pair.dest, Amount: amount("0.2")}, amount("0.00001")))
 		check(t, ctx.Sign(x, pair.key))
 		if l.Add(x).Status != validation.PendingFunding || l.Add(f.withdraw(pair.dest)).Status != validation.Valid {
 			t.Fatal("admission")
@@ -352,11 +352,18 @@ func TestCircularFundingAndStake(t *testing.T) {
 		t.Fatal("completed template failed validation", r)
 	}
 	for _, addr := range []state.Address{a, b} {
-		if l.View().Balance(addr) != amount("9.99999") {
+		if l.View().Balance(addr) != amount("0.09999") {
 			t.Fatal("circular settlement")
 		}
 	}
-	for range 9 {
+	// Mature a reward for the staker; genesis reserves may hold only 1 GLB.
+	job := must(l.Build(f.key.PublicKey(), b, nil))
+	if _, r := l.Complete(job, solve(job.Challenge(), true), f.key); r.Status != validation.PendingActivation {
+		t.Fatal(r)
+	}
+	f.now += block.MinimumBlockInterval
+	check(t, l.Process())
+	for range 8 {
 		f.mine(t, l, f.key)
 	}
 	if _, e := l.Build(f.key.PublicKey(), a, nil); e == nil {
@@ -370,12 +377,12 @@ func TestCircularFundingAndStake(t *testing.T) {
 	if _, e := l.Build(other.PublicKey(), a, stakes); e == nil {
 		t.Fatal("producer binding")
 	}
-	job := must(l.Build(f.key.PublicKey(), a, stakes))
+	job = must(l.Build(f.key.PublicKey(), a, stakes))
 	stake.Signature[0] ^= 1
 	if _, r := l.Complete(job, solve(job.Challenge(), true), f.key); r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
-	f.now += 300
+	f.now += block.MinimumBlockInterval
 	check(t, l.Process())
 	if l.View().Account(b).LockedBalance != amount("5") {
 		t.Fatal("stake")
@@ -400,7 +407,7 @@ func TestParallelSiblingValidation(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	f.now = 300
+	f.now = block.MinimumBlockInterval
 	check(t, l.Process())
 	if l.View().Height() != 1 {
 		t.Fatal("selection")
@@ -419,7 +426,7 @@ func TestDeferredChild(t *testing.T) {
 	source := remote.open(t, nil)
 	one := remote.mine(t, source, remote.key)
 	two := remote.mine(t, source, remote.key)
-	f.now = 600
+	f.now = 2 * block.MinimumBlockInterval
 	l := f.open(t, nil)
 	if r := l.Submit(two); r.Status != validation.MissingContext {
 		t.Fatal(r)
@@ -454,7 +461,7 @@ func TestDurableRecovery(t *testing.T) {
 	remote := other.open(t, nil)
 	one := other.mine(t, remote, f.key)
 	two := other.mine(t, remote, f.key)
-	f.now = 600
+	f.now = 2 * block.MinimumBlockInterval
 	l := f.open(t, nil)
 	bad := bytes.Clone(two)
 	bad[len(bad)-1] ^= 1
@@ -484,7 +491,7 @@ func TestDurableRecovery(t *testing.T) {
 		t.Fatal("clock rollback lost intent", l.MaintenanceError())
 	}
 	check(t, l.Close())
-	f.now = 600
+	f.now = 2 * block.MinimumBlockInterval
 	for range 2 {
 		l = f.open(t, nil)
 		if l.View().Tip() != b.Hash || len(l.db.Pending()) != 0 {
@@ -548,7 +555,7 @@ func TestRetryFailedSave(t *testing.T) {
 	if r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
-	f.now = 300
+	f.now = block.MinimumBlockInterval
 	dir := filepath.Join(f.cfg.Directory(f.net.Mode), "blocks")
 	check(t, os.Rename(dir, dir+".paused"))
 	if l.Process() == nil || l.View().Height() != 0 {
@@ -571,7 +578,7 @@ func TestBranchProfiles(t *testing.T) {
 		depth = 1000
 	}
 	a, b := f.history(t, depth, f.key), f.history(t, depth, must(identity.GenerateKey()))
-	f.now = uint64(depth) * 300
+	f.now = uint64(depth) * block.MinimumBlockInterval
 	var reference *state.View
 	for _, profile := range []struct {
 		name                    string
@@ -666,7 +673,7 @@ func TestBatchFeeReplacement(t *testing.T) {
 	f := setup(t)
 	l := f.open(t, nil)
 	ctx := transaction.Context{ChainID: f.net.ChainID}
-	recipients := []transaction.Recipient{{RecipientAddress: identity.Address{1}, Amount: amount("1")}, {RecipientAddress: identity.Address{2}, Amount: amount("2")}}
+	recipients := []transaction.Recipient{{RecipientAddress: identity.Address{1}, Amount: amount("0.01")}, {RecipientAddress: identity.Address{2}, Amount: amount("0.02")}}
 	add := func(fee string) validation.Result {
 		tx := must(transaction.NewBatchTransfer(0, 20, f.key.PublicKey(), recipients, amount(fee)))
 		check(t, ctx.Sign(tx, f.key))
@@ -690,7 +697,7 @@ func (f *fixture) history(t testing.TB, depth int, key *identity.PrivateKey) [][
 	}
 	var frames [][]byte
 	for i := range depth {
-		now := uint64(i) * 300
+		now := uint64(i) * block.MinimumBlockInterval
 		var stakes []*transaction.StakeDeposit
 		if i >= 10 {
 			stake := must(transaction.NewStakeDeposit(key.PublicKey(), amount("5"), amount("0.00001")))
@@ -698,14 +705,18 @@ func (f *fixture) history(t testing.TB, depth int, key *identity.PrivateKey) [][
 			check(t, ctx.Sign(stake, key))
 			stakes = append(stakes, stake)
 		}
-		job := must(mining.Build(v, pool, key.PublicKey(), identity.Address{99}, stakes, now))
+		reward := identity.Address{99}
+		if depth > 10 {
+			reward = identity.DeriveAddress(key.PublicKey())
+		}
+		job := must(mining.Build(v, pool, key.PublicKey(), reward, stakes, now))
 		raw := must(job.Complete(solve(job.Challenge(), true), v, validator, key, now))
-		r := validator.ValidateBytes(v, raw, now+300)
+		r := validator.ValidateBytes(v, raw, now+block.MinimumBlockInterval)
 		if r.Status != validation.Valid {
 			t.Fatal(i, r)
 		}
 		v = r.View()
-		pool.Rebase(v, nil, now+300)
+		pool.Rebase(v, nil, now+block.MinimumBlockInterval)
 		frames = append(frames, raw)
 	}
 	return frames
@@ -715,7 +726,7 @@ func BenchmarkReopen(b *testing.B) {
 	f := setup(b)
 	const depth = 128
 	frames := f.history(b, depth, f.key)
-	f.now = depth * 300
+	f.now = depth * block.MinimumBlockInterval
 	open := func() *Ledger { return must(Open(f.cfg, f.net, f.raw, nil, func() uint64 { return f.now })) }
 	l := open()
 	check(b, l.Adopt(frames))
@@ -769,7 +780,7 @@ func TestLocalSiblingOrder(t *testing.T) {
 			check(t, l.Close())
 			l = f.open(t, nil)
 		}
-		f.now = 300
+		f.now = block.MinimumBlockInterval
 		check(t, l.Process())
 		if l.View().Tip() != ids[0] || l.HasPendingActivation() || len(must(l.Block(ids[1]))) == 0 {
 			t.Fatal("sibling order changed", restart)
@@ -806,7 +817,7 @@ func TestLocalLostAcknowledgement(t *testing.T) {
 	if after := l.db.LocalCandidates(); len(after) != 1 || after[0] != before[0] {
 		t.Fatal("retry duplicated or reordered the record")
 	}
-	f.now = 300
+	f.now = block.MinimumBlockInterval
 	check(t, l.Process())
 	if l.View().Tip() != before[0].ID || l.HasPendingActivation() {
 		t.Fatal("retry did not resolve the candidate")
@@ -844,7 +855,7 @@ func TestLocalLostAcknowledgementRecovery(t *testing.T) {
 				if l.HasPendingActivation() {
 					t.Fatal("created a phantom candidate")
 				}
-				f.now = 300
+				f.now = block.MinimumBlockInterval
 				check(t, l.Process())
 				if l.View() != parent || l.HasPendingActivation() {
 					t.Fatal("recovered a candidate that was not persisted")
@@ -875,13 +886,13 @@ func TestLocalLostAcknowledgementRecovery(t *testing.T) {
 				key := must(identity.GenerateKey())
 				job = must(l.Build(key.PublicKey(), identity.Address{99}, nil))
 				alternative = must(job.Seal(solve(job.Challenge(), true), parent, key, f.now))
-				f.now = 300
+				f.now = block.MinimumBlockInterval
 				if r := l.Submit(alternative); r.Status != validation.Valid || l.View().Tip() != id {
 					t.Fatal("immediate submission bypassed earlier durable candidate", r)
 				}
 			}
 			if scenario == "intent" {
-				f.now = 300
+				f.now = block.MinimumBlockInterval
 				var b block.Block
 				check(t, b.UnmarshalBinary(signed))
 				r := l.validator.ValidateBytes(parent, signed, f.now)
@@ -899,7 +910,7 @@ func TestLocalLostAcknowledgementRecovery(t *testing.T) {
 					t.Fatal("candidate was not restored at its original order")
 				}
 			}
-			f.now = 300
+			f.now = block.MinimumBlockInterval
 			for range 3 {
 				check(t, l.Process())
 			}
@@ -966,7 +977,7 @@ func TestLocalReconciliationRevision(t *testing.T) {
 	if l.queue.ReadySize(second) == 0 {
 		t.Fatal("lost revision published during recovery")
 	}
-	f.now = 300
+	f.now = block.MinimumBlockInterval
 	check(t, l.Process())
 	if l.View().Tip() != first || l.HasPendingActivation() {
 		t.Fatal("reconciliation changed arrival order")
@@ -1000,7 +1011,7 @@ func TestDetachedPaymentCapacity(t *testing.T) {
 			var size uint64
 			var payments []*transaction.Transfer
 			for i, key := range keys {
-				tx := must(transaction.NewTransfer(f.now, until, key.PublicKey(), transaction.Recipient{RecipientAddress: state.Address{byte(41 + i)}, Amount: amount("1")}, amount("0.00001")))
+				tx := must(transaction.NewTransfer(f.now, until, key.PublicKey(), transaction.Recipient{RecipientAddress: state.Address{byte(41 + i)}, Amount: amount("0.01")}, amount("0.00001")))
 				check(t, ctx.Sign(tx, key))
 				if r := l.Add(tx); r.Status != validation.Valid {
 					t.Fatal(r)
@@ -1108,7 +1119,7 @@ func TestCloseDrainsLedger(t *testing.T) {
 		t.Run(operation, func(t *testing.T) {
 			f := setup(t)
 			f.cfg.TxIndex, f.cfg.AddressIndex = false, false
-			f.now = 300
+			f.now = block.MinimumBlockInterval
 			frames := f.history(t, 1, f.key)
 			id := state.Hash(frames[0][:block.HashSize])
 			l := f.open(t, nil)
@@ -1237,7 +1248,7 @@ func (g *admissionBarrier) Lock() {
 func TestAdmissionAcrossPublication(t *testing.T) {
 	f := setup(t)
 	frames := f.history(t, 1, f.key)
-	f.now = 300
+	f.now = block.MinimumBlockInterval
 	l := f.open(t, nil)
 	ref := mempool.New(l.validator, l.initial, f.cfg.MempoolMiB*config.MiB)
 	dest := state.Address{17}
@@ -1364,7 +1375,7 @@ func TestMovementPages(t *testing.T) {
 	f := setup(t)
 	main := f.history(t, 4, f.key)
 	side := f.history(t, 5, must(identity.GenerateKey()))
-	f.now = 1500
+	f.now = 5 * block.MinimumBlockInterval
 	l := f.open(t, nil)
 	check(t, l.Adopt(main))
 	address := state.Address{99}

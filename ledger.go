@@ -129,6 +129,17 @@ func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, 
 		last = l.waiting[len(l.waiting)-1].Order
 	}
 	l.queue.SetLocalStore(db.SaveLocal, db.DropLocal, last)
+	l.queue.SetRecoveryGuard(func(parent, id state.Hash, now uint64, admitted func(state.Hash) bool) bool {
+		if db.LocalLimitError() == nil {
+			return false
+		}
+		for _, c := range db.LocalCandidates() {
+			if c.Parent == parent && c.ID != id && c.Activation <= now && !admitted(c.ID) {
+				return true
+			}
+		}
+		return false
+	})
 	if len(l.waiting) == 0 {
 		l.report("recovery", l.recoverPending())
 	} else {
@@ -242,9 +253,12 @@ func (l *Ledger) maintain() bool {
 func (l *Ledger) MaintenanceError() error {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	result := l.db.PersistenceError()
-	if err := l.db.LocalLimitError(); err != nil {
-		result = errors.Join(result, fmt.Errorf("local recovery: %w", err))
+	var result error
+	if l.db != nil {
+		result = l.db.PersistenceError()
+		if err := l.db.LocalLimitError(); err != nil {
+			result = errors.Join(result, fmt.Errorf("local recovery: %w", err))
+		}
 	}
 	for op, e := range l.issues {
 		result = errors.Join(result, fmt.Errorf("%s: %w", op, e))

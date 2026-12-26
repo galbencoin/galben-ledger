@@ -12,6 +12,7 @@ import (
 
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/identity"
+	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/storage/blockfile"
 	"galben.org/node/internal/storage/disk"
@@ -183,7 +184,7 @@ func TestLocalActivationAcrossRestarts(t *testing.T) {
 		t.Fatal("retry changed arrival order")
 	}
 	check(t, l.Close())
-	for _, now := range []uint64{0, 300, 599} {
+	for _, now := range []uint64{0, block.MinimumBlockInterval, 2*block.MinimumBlockInterval - 1} {
 		f.now = now
 		l = f.open(t, nil)
 		check(t, l.Process())
@@ -194,12 +195,12 @@ func TestLocalActivationAcrossRestarts(t *testing.T) {
 		if !bytes.Equal(must(l.db.LocalFrame(id)), raw) || len(l.db.Pending()) != 0 {
 			t.Fatal("waiting frame changed")
 		}
-		if now == 0 && l.queue.ReadySize(id) != 0 {
+		if now == 0 && block.MinimumBlockInterval > protocol.MaxFutureTimestamp && l.queue.ReadySize(id) != 0 {
 			t.Fatal("future frame admitted before validation")
 		}
 		check(t, l.Close())
 	}
-	f.now = 600
+	f.now = 2 * block.MinimumBlockInterval
 	for range 2 {
 		l = f.open(t, nil)
 		if l.View().Tip() != id || l.HasPendingActivation() || len(l.db.LocalCandidates()) != 0 {
@@ -218,7 +219,7 @@ func TestLocalIntentBeforePublication(t *testing.T) {
 	if r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
-	f.now = 300
+	f.now = block.MinimumBlockInterval
 	parent := l.View()
 	next, frame, ok := l.queue.Take(parent)
 	if !ok || !bytes.Equal(frame, raw) {
@@ -249,7 +250,7 @@ func TestLocalChangedTip(t *testing.T) {
 	if r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
-	f.now = 300
+	f.now = block.MinimumBlockInterval
 	check(t, l.Adopt([][]byte{sibling}))
 	check(t, l.Close())
 	l = f.open(t, nil)
@@ -382,7 +383,7 @@ func TestResumeRetainedPath(t *testing.T) {
 	f.cfg.TxIndex, f.cfg.AddressIndex = false, false
 	main := f.history(t, 5, f.key)
 	side := f.history(t, 4, must(identity.GenerateKey()))
-	f.now = 1500
+	f.now = 5 * block.MinimumBlockInterval
 	l := f.open(t, nil)
 	check(t, l.Adopt(main))
 	base := l.View()
@@ -391,7 +392,7 @@ func TestResumeRetainedPath(t *testing.T) {
 	last := state.Hash(side[2][:block.HashSize])
 	gap := state.Hash(side[1][:block.HashSize])
 	if id, h, ok := cursor.Resume(); !ok || id != last || h != 3 || l.View() != base || l.HasPendingActivation() {
-		t.Fatal("invalid checkpoint or premature publication")
+		t.Fatal("invalid checkpoint or premature publication", id == last, h, ok, l.View() == base, l.HasPendingActivation())
 	}
 	replays := l.replays.Load()
 	check(t, cursor.Adopt(side[3:]))
@@ -431,7 +432,7 @@ func TestResumeRetainedPath(t *testing.T) {
 func TestHistoryPersistencePrefix(t *testing.T) {
 	f := setup(t)
 	frames := f.history(t, 3, f.key)
-	f.now = 900
+	f.now = 3 * block.MinimumBlockInterval
 	ref := *f
 	ref.cfg.DataDir = t.TempDir()
 	reference := ref.open(t, nil)
@@ -477,7 +478,7 @@ func BenchmarkHistoryPersistence(b *testing.B) {
 	f := setup(b)
 	const depth = 32
 	frames := f.history(b, depth, f.key)
-	f.now = depth * 300
+	f.now = depth * block.MinimumBlockInterval
 	var confirmation, slowest time.Duration
 	var body, undo, syncBody, syncUndo, dirs time.Duration
 	var records, activation, recordPublish, activePublish time.Duration
@@ -552,7 +553,7 @@ func TestLocalRecoveryReducedLimits(t *testing.T) {
 					}
 				}
 				if scenario == "clock" && i == 0 {
-					f.now = 300
+					f.now = block.MinimumBlockInterval
 				} else {
 					f.now = 0
 				}
@@ -627,12 +628,12 @@ func TestLocalRecoveryReducedLimits(t *testing.T) {
 				}
 			}
 			check(t, l.Close())
-			f.now = 300
+			f.now = block.MinimumBlockInterval
 			l = f.open(t, nil)
 			if l.View().Tip() != winner {
 				t.Fatal("eligible sibling priority changed")
 			}
-			f.now = 600
+			f.now = 2 * block.MinimumBlockInterval
 			for range 2 {
 				check(t, l.Process())
 			}
@@ -652,5 +653,48 @@ func TestLocalRecoveryReducedLimits(t *testing.T) {
 				t.Fatal("recovery was not durable")
 			}
 		})
+	}
+}
+
+func TestLocalRecoveryBeforeRemoteAdmission(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	var ids []state.Hash
+	for range 2 {
+		key := must(identity.GenerateKey())
+		job := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
+		raw, r := l.Complete(job, solve(job.Challenge(), true), key)
+		if r.Status != validation.PendingActivation {
+			t.Fatal(r)
+		}
+		ids = append(ids, state.Hash(raw[:block.HashSize]))
+	}
+	key := must(identity.GenerateKey())
+	job := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
+	remote := must(job.Seal(solve(job.Challenge(), true), l.View(), key, f.now))
+	check(t, l.Close())
+	f.cfg.Validation.MaxPendingBlocks = 1
+	l = f.open(t, nil)
+	if ready, _, _ := l.queue.Stats(); ready != 0 {
+		t.Fatal("future locals consumed capacity")
+	}
+	f.now = block.MinimumBlockInterval
+	// Admission must also be protected when recovery is already running.
+	if r := l.queue.Submit(l.View(), remote); r.Status != validation.ResourceLimit {
+		t.Fatal("remote bypassed durable recovery", r)
+	}
+	if r := l.Submit(remote); r.Status != validation.ResourceLimit {
+		t.Fatal("remote consumed recovery slot", r)
+	}
+	if l.queue.ReadySize(ids[0]) == 0 {
+		t.Fatal("eligible persisted sibling was not restored")
+	}
+	check(t, l.Process())
+	if l.View().Tip() != ids[0] {
+		t.Fatal("earlier durable sibling lost priority")
+	}
+	check(t, l.Process())
+	if l.HasPendingActivation() || len(l.db.LocalCandidates()) != 0 {
+		t.Fatal("remaining local was not recovered")
 	}
 }

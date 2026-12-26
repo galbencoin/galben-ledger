@@ -106,6 +106,13 @@ func (l *Ledger) enqueue(raw []byte) (*state.View, validation.Result) {
 	if err != nil {
 		return nil, validation.Result{Status: validation.MissingContext, Err: err}
 	}
+	// A reduced durable budget can leave eligible local siblings outside
+	// the queue. Recover them before spending a scarce admission slot.
+	if l.db.LocalLimitError() != nil {
+		if err := l.restoreLocals(true); err != nil {
+			l.report("recovery", err)
+		}
+	}
 	r := l.queue.Submit(parent, raw)
 	if r.Status == validation.PendingActivation || r.Status == validation.PendingValidation || r.Status == validation.Valid {
 		return parent, r
@@ -156,8 +163,18 @@ func (l *Ledger) restoreLocals(changedOnly bool) error {
 	if revision, candidates := l.db.LocalCandidatesSince(l.waitingRevision); revision != l.waitingRevision {
 		l.waitingRevision, l.waiting = revision, candidates
 	} else if changedOnly {
-		// Leave existing time/history retries to periodic processing.
-		return nil
+		// Eligibility can change without a storage revision.
+		now := l.now()
+		due := false
+		for _, c := range l.waiting {
+			if c.Activation <= now {
+				due = true
+				break
+			}
+		}
+		if !due {
+			return nil
+		}
 	}
 	var result error
 	over := l.db.LocalLimitError() != nil
