@@ -238,6 +238,9 @@ func (l *Ledger) MaintenanceError() error {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	var result error
+	if err := l.db.LocalLimitError(); err != nil {
+		result = fmt.Errorf("local recovery: %w", err)
+	}
 	for op, e := range l.issues {
 		result = errors.Join(result, fmt.Errorf("%s: %w", op, e))
 	}

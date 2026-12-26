@@ -533,3 +533,124 @@ func BenchmarkHistoryPersistence(b *testing.B) {
 	b.ReportMetric(float64(recordPublish)/blocks, "record-publish-ns/block")
 	b.ReportMetric(float64(activePublish)/blocks, "active-publish-ns/block")
 }
+
+func TestLocalRecoveryReducedLimits(t *testing.T) {
+	for _, scenario := range []string{"count", "bytes", "oversized", "work", "clock"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := setup(t)
+			l := f.open(t, nil)
+			var frames [][]byte
+			var ids []state.Hash
+			for i := range 2 {
+				if scenario == "work" && i == 1 {
+					sender := identity.DeriveAddress(f.key.PublicKey())
+					if r := l.Add(f.transfer(state.Address{17}, "0.00002")); r.Status != validation.PendingFunding {
+						t.Fatal(r)
+					}
+					if r := l.Add(f.withdraw(sender)); r.Status != validation.Valid {
+						t.Fatal(r)
+					}
+				}
+				if scenario == "clock" && i == 0 {
+					f.now = 300
+				} else {
+					f.now = 0
+				}
+				key := must(identity.GenerateKey())
+				job := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
+				raw, r := l.Complete(job, solve(job.Challenge(), true), key)
+				if r.Status != validation.PendingActivation {
+					t.Fatal(r)
+				}
+				frames = append(frames, raw)
+				ids = append(ids, state.Hash(raw[:block.HashSize]))
+			}
+			before := l.db.LocalCandidates()
+			winner := ids[0]
+			switch scenario {
+			case "count", "clock", "work":
+				f.cfg.Validation.MaxPendingBlocks = 1
+			case "bytes":
+				f.cfg.Validation.MaxPendingBlocksMemory = uint64(max(len(frames[0]), len(frames[1])))
+			case "oversized":
+				f.cfg.Validation.MaxPendingBlocksMemory = uint64(min(len(frames[0]), len(frames[1])) - 1)
+			}
+			if scenario == "work" {
+				if bytes.Compare(before[0].Work[:], before[1].Work[:]) >= 0 {
+					t.Fatal("fixture did not produce a higher-work sibling")
+				}
+				winner = ids[1]
+			}
+			if scenario == "clock" {
+				winner = ids[1]
+			}
+			check(t, l.Close())
+			f.now = 0
+			l = f.open(t, nil)
+			if !l.HasPendingActivation() || !errors.Is(l.MaintenanceError(), disk.ErrLocalCapacity) {
+				t.Fatal("missing recovery diagnostic")
+			}
+			after := l.db.LocalCandidates()
+			if len(after) != len(before) || after[0] != before[0] || after[1] != before[1] {
+				t.Fatal("durable metadata changed during restart")
+			}
+			if ready, _, used := l.queue.Stats(); ready != 0 || used != 0 {
+				t.Fatal("ineligible records occupied recovery capacity")
+			}
+			for i, id := range ids {
+				if !bytes.Equal(must(l.db.LocalFrame(id)), frames[i]) {
+					t.Fatal("durable frame changed")
+				}
+				if order := must(l.db.SaveLocal(id, before[i].Order+10, frames[i])); order != before[i].Order {
+					t.Fatal("existing record retry changed order")
+				}
+			}
+			key := must(identity.GenerateKey())
+			job := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
+			if raw, r := l.Complete(job, solve(job.Challenge(), true), key); raw != nil || (!errors.Is(r.Err, disk.ErrLocalCapacity) && !errors.Is(r.Err, validation.ErrCapacity)) {
+				t.Fatal("admitted new local work above budget", r)
+			}
+			signed := must(job.Seal(solve(job.Challenge(), true), l.View(), key, f.now))
+			if _, err := l.db.SaveLocal(state.Hash(signed[:block.HashSize]), before[1].Order+1, signed); !errors.Is(err, disk.ErrLocalCapacity) {
+				t.Fatal("storage admitted a new record above budget", err)
+			}
+			if scenario == "oversized" {
+				q := must(validation.New(f.cfg.Validation)).NewPending(func() uint64 { return f.now })
+				if r := q.RestoreLocal(l.View(), frames[0], before[0].Order); r.Status != validation.PendingActivation {
+					t.Fatal(r)
+				}
+				if r := q.Submit(l.View(), frames[1]); r.Status != validation.ResourceLimit {
+					t.Fatal("oversized recovery allowed normal admission", r)
+				}
+				if r := q.DeferContext(frames[1]); r.Status != validation.ResourceLimit {
+					t.Fatal("oversized recovery allowed deferred admission", r)
+				}
+			}
+			check(t, l.Close())
+			f.now = 300
+			l = f.open(t, nil)
+			if l.View().Tip() != winner {
+				t.Fatal("eligible sibling priority changed")
+			}
+			f.now = 600
+			for range 2 {
+				check(t, l.Process())
+			}
+			if l.HasPendingActivation() || len(l.db.LocalCandidates()) != 0 || l.View().Tip() != winner {
+				t.Fatal("durable candidates not recovered")
+			}
+			for i, id := range ids {
+				if !bytes.Equal(must(l.Block(id)), frames[i]) {
+					t.Fatal("lost recovered alternative")
+				}
+			}
+			check(t, l.MaintenanceError())
+			check(t, l.View().Audit())
+			check(t, l.Close())
+			l = f.open(t, nil)
+			if l.HasPendingActivation() || l.View().Tip() != winner {
+				t.Fatal("recovery was not durable")
+			}
+		})
+	}
+}

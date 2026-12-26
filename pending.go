@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"bytes"
 	"errors"
 	"sort"
 	"time"
@@ -137,16 +138,61 @@ func (l *Ledger) wakeParent(id state.Hash) {
 	l.mu.Unlock()
 }
 
-// Restore all eligible siblings before Take selects one. Keep only metadata
-// for entries blocked by the clock, missing history or queue pressure.
+// Restore eligible siblings in priority order when capacity is reduced.
+// Keep only metadata for entries blocked by time, history or queue pressure.
 func (l *Ledger) restoreLocals() error {
 	if !l.restoring.CompareAndSwap(false, true) {
 		return nil
 	}
 	defer l.restoring.Store(false)
 	var result error
+	over := l.db.LocalLimitError() != nil
+	now := l.now()
+	if over {
+		// A reduced budget may not fit all siblings. Select eligible
+		// families in arrival order, then use the queue's work/arrival
+		// priority within each family before reading any bodies.
+		first := make(map[state.Hash]uint64)
+		for _, c := range l.waiting {
+			if c.Activation <= now && (first[c.Parent] == 0 || c.Order < first[c.Parent]) {
+				first[c.Parent] = c.Order
+			}
+		}
+		for _, c := range l.waiting {
+			if first[c.Parent] == 0 {
+				first[c.Parent] = c.Order
+			}
+		}
+		sort.SliceStable(l.waiting, func(i, j int) bool {
+			a, b := l.waiting[i], l.waiting[j]
+			if a.Parent != b.Parent {
+				return first[a.Parent] < first[b.Parent]
+			}
+			if cmp := bytes.Compare(a.Work[:], b.Work[:]); cmp != 0 {
+				return cmp > 0
+			}
+			return a.Order < b.Order
+		})
+	}
 	retry := l.waiting[:0]
-	for _, c := range l.waiting {
+	for i, c := range l.waiting {
+		// Do not let an ineligible frame occupy the only recovery slot.
+		if over && c.Activation > now {
+			retry = append(retry, c)
+			continue
+		}
+		if l.queue.ReadySize(c.ID) != 0 {
+			l.schedule(c.Parent)
+			continue
+		}
+		if !l.queue.CanRestoreLocal(c.ID, c.Size()) {
+			if over {
+				retry = append(retry, l.waiting[i:]...)
+				break
+			}
+			retry = append(retry, c)
+			continue
+		}
 		done, err := l.restoreLocal(c)
 		if !done {
 			retry = append(retry, c)
@@ -155,6 +201,8 @@ func (l *Ledger) restoreLocals() error {
 	}
 	if len(retry) == 0 {
 		retry = nil
+	} else if over {
+		sort.Slice(retry, func(i, j int) bool { return retry[i].Order < retry[j].Order })
 	}
 	l.waiting = retry
 	return result
@@ -178,7 +226,7 @@ func (l *Ledger) restoreLocal(c disk.LocalCandidate) (bool, error) {
 	case validation.Valid, validation.PendingActivation:
 		l.schedule(c.Parent)
 		return true, nil
-	case validation.PendingValidation:
+	case validation.PendingValidation, validation.ResourceLimit:
 		return false, nil
 	case validation.Duplicate:
 		if l.queue.ReadySize(c.ID) != 0 {
