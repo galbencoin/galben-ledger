@@ -122,7 +122,7 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	if clock == nil {
 		clock = func() uint64 { return uint64(time.Now().Unix()) }
 	}
-	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPending(clock), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), now: clock, pending: map[state.Hash]uint64{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
+	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPendingWithTimeout(clock, c.ReconstructionTimeout), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), now: clock, pending: map[state.Hash]uint64{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
 	l.queue.SetHistoryProtector(db.ProtectHistory)
 	l.retries = make(map[state.Hash]retryState)
 	l.elapsed = time.Now
@@ -340,6 +340,8 @@ func (l *Ledger) Close() error {
 	return l.closeErr
 }
 
+func (l *Ledger) ReconstructionTimeout() time.Duration { return l.queue.ReconstructionTimeout() }
+
 func (l *Ledger) View() *state.View { l.mu.RLock(); defer l.mu.RUnlock(); return l.active }
 func (l *Ledger) Block(id state.Hash) ([]byte, error) {
 	if !l.begin() {
@@ -440,7 +442,19 @@ func (l *Ledger) Refresh(j *mining.Job) bool {
 	return j == nil || j.Refresh(l.active, l.pool, l.now(), l.cfg.MiningRefresh)
 }
 
+var ErrStaleMiningJob = errors.New("stale mining job")
+
+// CompleteFresh uses the ledger clock and the active parent to reject expired
+// or superseded requests before sealing. Submission still checks the parent.
+func (l *Ledger) CompleteFresh(job *mining.Job, nonce mining.Nonce, signer block.Signer) ([]byte, validation.Result) {
+	return l.complete(job, nonce, signer, true)
+}
+
 func (l *Ledger) Complete(job *mining.Job, nonce mining.Nonce, signer block.Signer) ([]byte, validation.Result) {
+	return l.complete(job, nonce, signer, false)
+}
+
+func (l *Ledger) complete(job *mining.Job, nonce mining.Nonce, signer block.Signer, fresh bool) ([]byte, validation.Result) {
 	if !l.begin() {
 		return nil, validation.Result{Err: disk.ErrClosed}
 	}
@@ -448,8 +462,14 @@ func (l *Ledger) Complete(job *mining.Job, nonce mining.Nonce, signer block.Sign
 	if job == nil {
 		return nil, validation.Result{Err: block.ErrFormat}
 	}
-	parent := l.View()
-	raw, err := job.Seal(nonce, parent, signer, l.now())
+	l.mu.RLock()
+	parent, now := l.active, l.now()
+	stale := fresh && job.Refresh(parent, l.pool, now, l.cfg.MiningRefresh)
+	l.mu.RUnlock()
+	if stale {
+		return nil, validation.Result{Err: ErrStaleMiningJob}
+	}
+	raw, err := job.Seal(nonce, parent, signer, now)
 	if err != nil {
 		return nil, validation.Result{Err: err}
 	}

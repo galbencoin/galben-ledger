@@ -104,7 +104,7 @@ func (l *Ledger) replay(parent *state.View, id state.Hash, save bool) (*state.Vi
 		return nil, err
 	}
 	defer release()
-	frame, err := disk.DecodeFrame(raw)
+	frame, err := disk.DecodeFrameWithRules(raw, block.RulesFor(parent.Config()))
 	if err != nil {
 		return nil, err
 	}
@@ -388,13 +388,13 @@ func (l *Ledger) reinsertBlock(v *state.View, id state.Hash, remote bool) error 
 		return fmt.Errorf("%x: %w", id, err)
 	}
 	var b block.Block
-	if err = b.UnmarshalBinary(raw); err != nil {
+	if err = b.UnmarshalWithRules(raw, block.RulesFor(v.Config())); err != nil {
 		return err
 	}
 	if b.Hash != id {
 		return block.ErrHash
 	}
-	if err = b.Verify(v.Config().ChainID); err != nil {
+	if err = b.VerifyWithRules(v.Config().ChainID, block.RulesFor(v.Config())); err != nil {
 		return err
 	}
 	for _, tx := range b.Body[2:] {
@@ -473,7 +473,7 @@ func (l *Ledger) Adopt(frames [][]byte) error {
 
 func (c *Branch) Adopt(frames [][]byte) error {
 	return c.adopt(len(frames), func(i int) (*disk.Frame, error) {
-		return disk.DecodeFrame(frames[i])
+		return disk.DecodeFrameWithRules(frames[i], block.RulesFor(c.l.initial.Config()))
 	})
 }
 

@@ -115,6 +115,40 @@ func (f *fixture) mine(t *testing.T, l *Ledger, key *identity.PrivateKey) []byte
 	return raw
 }
 
+func TestCompleteFresh(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	pay := identity.DeriveAddress(f.key.PublicKey())
+	first := must(l.Build(f.key.PublicKey(), pay, nil))
+	if l.Add(f.withdraw(pay)).Status != validation.Valid {
+		t.Fatal("withdrawal")
+	}
+	if l.Refresh(first) {
+		t.Fatal("premature mempool refresh")
+	}
+	f.now = uint64(f.cfg.MiningRefresh / time.Second)
+	if !l.Refresh(first) {
+		t.Fatal("mempool refresh")
+	}
+	if raw, r := l.CompleteFresh(first, solve(first.Challenge(), true), f.key); raw != nil || !errors.Is(r.Err, ErrStaleMiningJob) {
+		t.Fatal("stale mempool candidate", r)
+	}
+	next := must(l.Build(f.key.PublicKey(), pay, nil))
+	f.now += block.MinimumBlockInterval
+	if raw, r := l.CompleteFresh(next, solve(next.Challenge(), true), f.key); raw != nil || !errors.Is(r.Err, ErrStaleMiningJob) {
+		t.Fatal("expired candidate", r)
+	}
+	current := must(l.Build(f.key.PublicKey(), pay, nil))
+	if raw, r := l.CompleteFresh(current, solve(current.Challenge(), true), f.key); len(raw) == 0 || r.Status != validation.PendingActivation {
+		t.Fatal("fresh candidate", r)
+	}
+	f.now += block.MinimumBlockInterval
+	check(t, l.Process())
+	if raw, r := l.CompleteFresh(current, solve(current.Challenge(), true), f.key); raw != nil || !errors.Is(r.Err, ErrStaleMiningJob) {
+		t.Fatal("old parent", r)
+	}
+}
+
 func TestPoolMiningRestart(t *testing.T) {
 	f := setup(t)
 	l := f.open(t, nil)

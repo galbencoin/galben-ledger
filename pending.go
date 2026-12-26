@@ -348,7 +348,7 @@ func (l *Ledger) process(id state.Hash) error {
 			break
 		}
 		var b block.Block
-		if err = b.UnmarshalBinary(raw); err != nil {
+		if err = b.UnmarshalWithRules(raw, block.RulesFor(parent.Config())); err != nil {
 			hash := state.Hash(raw[:block.HashSize])
 			if e := l.db.DropLocal(hash); e != nil {
 				l.queue.Release(hash)
