@@ -10,18 +10,56 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 - Active chain state and transaction queries
 - Mining job coordination and ledger maintenance
 
+## Lifecycle
+
+`Open` and `OpenWithLogger` receive the local configuration, the network configuration and the original genesis bytes. A new data directory is initialized with the genesis block. An existing one is restored and audited, and unfinished local blocks are recovered.
+
+A background task prunes storage. The owner must call `Process` periodically, because activation times and future timestamps depend on the clock. `galben-p2p-service` calls it once per second.
+
+`Close` stops new operations, waits for the active ones and closes the storage. `BeginClose` only stops new operations and `Stopping` signals that moment. Do not call `Close` from a fetch callback.
+
+## Operations
+
+| Area | Functions |
+| --- | --- |
+| Blocks | `Submit`, `Process`, `Block`, `Record`, `ActiveHash`, `Frame` |
+| Branches | `Adopt`, `Branch`, `Compare`, `CompareTip` |
+| State | `View`, `ChainSnapshot`, `NetworkStatus` |
+| Transactions | `Add`, `CheckTransaction`, `Transaction`, `Transactions` |
+| Address history | `Movements`, `MovementsPage`, `LatestMovementsPage` |
+| Mining | `Build`, `Refresh`, `CompleteFresh`, `Complete` |
+| Maintenance | `MaintenanceError`, `StorageUsage`, `PruneStats`, `ReinsertionStats` |
+
+- `Transaction` requires the transaction index, and address history requires the address index.
+- `Add` only admits a transaction to the local pool. The host is responsible for relaying it.
+- `CompleteFresh` rejects outdated jobs with `ErrStaleMiningJob`. `Complete` does not apply the refresh check.
+
+## Branch adoption
+
+The ledger activates a branch only when it has more accumulated work than the active tip, or the same work and a greater height. It validates every block of the branch before changing the active tip, and the change is durable before it becomes visible. Individual transactions from detached blocks return to the pool when they are still valid.
+
+A reorganization can start at any depth. If a required block body has been pruned, the ledger requests it through the fetch callback passed to `Open`, or the one set later with `SetFetcher` or `SetHistoryFetcher`. Until a source answers, the affected branch reports `ErrHistoryPending`.
+
+## Failures
+
+If the result of a durable write is uncertain, the ledger stops accepting operations. Close it and open it again to recover. `MaintenanceError` reports this condition and any other background error.
+
 ## Requirements
 
 - Go 1.27.4 or later, as specified in `go.mod`.
-- The related Galben modules in sibling directories, using the shared Go workspace.
+- The Galben module versions pinned in `go.mod`, from the module cache or a configured proxy. To work on several modules together, add their sibling checkouts to a local Go workspace.
+- The Pebble version pinned in `go.mod`.
 
 ## Testing
 
-Run from this repository directory:
+Run both build profiles from this repository directory:
 
 ```sh
 go test ./...
+go test -tags=testnet ./...
 ```
+
+Set `GALBEN_LONG_TESTS=1` to run `TestBranchProfiles` with 1,000-block branches instead of 8.
 
 ## License
 
