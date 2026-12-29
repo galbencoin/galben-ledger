@@ -44,7 +44,7 @@ type Ledger struct {
 	now                func() uint64
 	pending            map[state.Hash]uint64
 	sequence           uint64
-	retries            map[state.Hash]retryState
+	retries, sources   map[state.Hash]retryState
 	elapsed            func() time.Time
 	busy               atomic.Int32
 	replays, rollbacks atomic.Uint64
@@ -124,7 +124,7 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	}
 	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPendingWithTimeout(clock, c.ReconstructionTimeout), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), now: clock, pending: map[state.Hash]uint64{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
 	l.queue.SetHistoryProtector(db.ProtectHistory)
-	l.retries = make(map[state.Hash]retryState)
+	l.retries, l.sources = make(map[state.Hash]retryState), make(map[state.Hash]retryState)
 	l.elapsed = time.Now
 	l.issues = make(map[string]error)
 	l.fetch = fetch
@@ -146,7 +146,8 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 		return false
 	})
 	if len(l.waiting) == 0 {
-		l.report("recovery", l.recoverPending())
+		missing, err := l.recoverPending()
+		l.report("recovery", errors.Join(err, l.recoverHistory(missing)))
 	} else {
 		l.report("recovery", l.Process())
 	}
@@ -411,14 +412,30 @@ func (l *Ledger) Add(tx transaction.Transaction) validation.Result {
 	return l.pool.AddWithLock(tx, l.now(), l.mu.RLocker())
 }
 
+// Publication can replace the tip between reading the view and the pool.
+const poolAttempts = 8
+
+// withPool runs fn without holding mu, so slow readers never delay publication.
+func (l *Ledger) withPool(fn func(*state.View) error) error {
+	var err error
+	for range poolAttempts {
+		if err = fn(l.View()); !errors.Is(err, state.ErrParent) {
+			break
+		}
+	}
+	return err
+}
+
 func (l *Ledger) Transactions() ([]transaction.Transaction, error) {
 	if !l.begin() {
 		return nil, disk.ErrClosed
 	}
 	defer l.end()
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	items, _, err := l.pool.Snapshot(l.active.Tip())
+	var items []transaction.Transaction
+	err := l.withPool(func(v *state.View) (err error) {
+		items, _, err = l.pool.Snapshot(v.Tip())
+		return err
+	})
 	return items, err
 }
 
@@ -427,9 +444,12 @@ func (l *Ledger) Build(pk identity.PublicKey, reward identity.Address, stakes []
 		return nil, disk.ErrClosed
 	}
 	defer l.end()
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	return mining.Build(l.active, l.pool, pk, reward, stakes, l.now())
+	var job *mining.Job
+	err := l.withPool(func(v *state.View) (err error) {
+		job, err = mining.Build(v, l.pool, pk, reward, stakes, l.now())
+		return err
+	})
+	return job, err
 }
 
 func (l *Ledger) Refresh(j *mining.Job) bool {

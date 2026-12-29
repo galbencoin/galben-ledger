@@ -137,3 +137,41 @@ func TestOrdinaryTransactionLimits(t *testing.T) {
 		}
 	}
 }
+
+// A payment that does not fit in the block keeps the newer ones waiting.
+func TestReducedBlockSizeKeepsSenderOrder(t *testing.T) {
+	f := setup(t)
+	r := block.DefaultRules()
+	r.MaxBlockSize = block.MinOrdinaryBlockSize + 2*transaction.TransferSize + transaction.GenesisWithdrawalSize
+	f.net.Rules = r
+	l := f.open(t, nil)
+	other := must(identity.GenerateKey())
+	for _, key := range []*identity.PrivateKey{f.key, other} {
+		if result := l.Add(f.withdraw(identity.DeriveAddress(key.PublicKey()))); result.Status != validation.Valid {
+			t.Fatal(result)
+		}
+	}
+	f.mine(t, l, f.key)
+	var recipients []transaction.Recipient
+	for i := byte(1); i <= 20; i++ {
+		recipients = append(recipients, transaction.Recipient{RecipientAddress: identity.Address{i}, Amount: amount("0.001")})
+	}
+	ctx := transaction.Context{ChainID: f.net.ChainID}
+	older := must(transaction.NewBatchTransfer(1, 20, f.key.PublicKey(), recipients, amount("0.00001")))
+	check(t, ctx.Sign(older, f.key))
+	newer := f.spend(f.key, identity.Address{5}, 2, "0.01", "0.00001")
+	for _, tx := range []transaction.Transaction{f.spend(other, identity.Address{5}, 1, "0.01", "0.0001"), older, newer} {
+		if result := l.Add(tx); result.Status != validation.Valid {
+			t.Fatal(result)
+		}
+	}
+	for _, left := range []int{2, 1, 0} {
+		f.mine(t, l, f.key)
+		if n := len(must(l.Transactions())); n != left {
+			t.Fatal("wrong remaining payments", n, left)
+		}
+		if left == 1 && l.PoolRaw(must(ctx.Hash(newer))) == nil {
+			t.Fatal("newer payment mined first")
+		}
+	}
+}

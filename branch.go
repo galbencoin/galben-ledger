@@ -19,6 +19,9 @@ var ErrDeferred = errors.New("block not yet eligible for activation")
 // ErrHistoryPending means that a pruned body needs an external source.
 var ErrHistoryPending = errors.New("historical body awaiting a source")
 
+// errGap stops an archive activation before a height loses its body.
+var errGap = fmt.Errorf("%w: %w: incomplete archive branch", state.ErrContext, ErrHistoryPending)
+
 // DependencyError identifies the missing record or body during replay.
 type DependencyError struct {
 	ID  state.Hash
@@ -39,6 +42,7 @@ func (l *Ledger) SetFetcher(fetch func(state.Hash) ([]byte, func(), error)) {
 	defer l.mu.Unlock()
 	l.fetchFrame = fetch
 	l.fetchHistory, l.historyResolved = nil, nil
+	l.wakeHistory()
 }
 
 // SetHistoryFetcher supplies a local height hint when the header survived
@@ -53,6 +57,7 @@ func (l *Ledger) SetHistoryFetcher(fetch func(state.Hash, uint64, bool) ([]byte,
 	defer l.mu.Unlock()
 	l.fetchFrame = nil
 	l.fetchHistory, l.historyResolved = fetch, resolved
+	l.wakeHistory()
 }
 
 func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
@@ -226,6 +231,53 @@ func (l *Ledger) resolve(base *state.View, id state.Hash, save bool) (*state.Vie
 	}
 }
 
+// missing returns the first body that resolve would request from a source.
+// It reads only records, so finding a gap never repeats a replay.
+func (l *Ledger) missing(base *state.View, id state.Hash) (gap state.Hash, found bool) {
+	var fork uint64
+	for {
+		r, err := l.db.Record(id)
+		if err != nil {
+			return state.Hash{}, false
+		}
+		fork = r.Header.Height
+		if fork <= base.Height() {
+			if active, err := viewHash(base, fork); err != nil || active == id {
+				break
+			}
+		}
+		if fork == 0 {
+			return state.Hash{}, false
+		}
+		if r.Body.Length == 0 {
+			gap, found = id, true
+		}
+		id = r.Header.PreviousBlockHash
+	}
+	for h := base.Height(); h > fork; h-- {
+		if _, r := l.activeRecord(base, h); len(r.Undo) != 0 {
+			continue
+		}
+		// Without undo data the ancestor is replayed from genesis.
+		for h = 1; h <= fork; h++ {
+			if id, r := l.activeRecord(base, h); r.Body.Length == 0 {
+				return id, true
+			}
+		}
+		break
+	}
+	return gap, found
+}
+
+func (l *Ledger) activeRecord(base *state.View, height uint64) (state.Hash, disk.Record) {
+	id, err := viewHash(base, height)
+	if err != nil {
+		return id, disk.Record{}
+	}
+	r, _ := l.db.Record(id)
+	return id, r
+}
+
 func activeRank(v *state.View) (chain.Rank, error) {
 	h, ok := v.Header(v.Height())
 	if !ok || h.Height != v.Height() {
@@ -236,6 +288,12 @@ func activeRank(v *state.View) (chain.Rank, error) {
 
 func (l *Ledger) publish(base, v *state.View, fork uint64) error {
 	retry, err := l.commit(base, v, fork)
+	if errors.Is(err, errGap) {
+		// The stored intent pins the path, so restored bodies cannot expire.
+		if _, fork, err = l.resolve(base, v.Tip(), true); err == nil {
+			retry, err = l.commit(base, v, fork)
+		}
+	}
 	if retry {
 		l.retryDetached(false)
 	}
@@ -278,6 +336,15 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 	if !chain.Better(candidate, current) {
 		return false, l.db.Resolve(v.Tip())
 	}
+	if l.cfg.PruneGiB == 0 {
+		ancestor, err := viewHash(v, fork)
+		if err != nil {
+			return false, err
+		}
+		if !l.db.RetainedPath(v.Tip(), v.Height(), ancestor, fork) {
+			return false, errGap
+		}
+	}
 	if err := activate(old.Tip(), v); err != nil {
 		if errors.Is(err, disk.ErrUncertain) {
 			l.issues["activation"] = err
@@ -291,6 +358,7 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 	now := l.now()
 	l.pool.Rebase(v, nil, now)
 	if fork < old.Height() {
+		branch := new(detachedBranch)
 		for h := fork; h < old.Height(); {
 			h++
 			if expiredHeight(v, h) {
@@ -305,26 +373,55 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 				l.issues["detached"] = validation.ErrCapacity
 				break
 			}
-			l.detached = append(l.detached, detachedBlock{id, h})
+			l.detached = append(l.detached, detachedBlock{id: id, height: h, branch: branch})
+			branch.blocks++
+		}
+		// Maintenance needs mu, so no body can expire before this pin. The new
+		// tip is already durable. A closed store must not fail its activation.
+		if branch.blocks != 0 {
+			if release, err := l.db.ProtectHistory(old.Tip()); err == nil {
+				branch.release = release
+			}
 		}
 	}
 	return len(l.detached) > 0, nil
 }
 
+// Unavailable counts displaced blocks first found without a local body.
+// They are retried until they expire and do not raise a maintenance error.
 type ReinsertionStats struct {
 	mempool.ReinsertionStats
-	ReadErrors uint64
+	ReadErrors, Unavailable uint64
 }
 
 func (l *Ledger) ReinsertionStats() ReinsertionStats {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return ReinsertionStats{ReinsertionStats: l.pool.ReinsertionStats(), ReadErrors: l.reinsertion.ReadErrors}
+	return ReinsertionStats{ReinsertionStats: l.pool.ReinsertionStats(), ReadErrors: l.reinsertion.ReadErrors, Unavailable: l.reinsertion.Unavailable}
 }
 
 type detachedBlock struct {
-	id     state.Hash
-	height uint64
+	id      state.Hash
+	height  uint64
+	branch  *detachedBranch
+	missing bool
+}
+
+// A displaced branch stays pinned until each block is reinserted, expires,
+// is dropped or proves unavailable. Only the reinsertion worker calls done.
+type detachedBranch struct {
+	release func()
+	blocks  int
+}
+
+func (b *detachedBranch) done() {
+	if b == nil {
+		return
+	}
+	b.blocks--
+	if b.blocks == 0 && b.release != nil {
+		b.release()
+	}
 }
 
 func expiredHeight(v *state.View, h uint64) bool {
@@ -348,17 +445,39 @@ func (l *Ledger) retryDetached(remote bool) {
 	for _, item := range pending {
 		v := l.View()
 		if expiredHeight(v, item.height) {
+			item.branch.done()
 			continue
 		}
-		if err := l.reinsertBlock(v, item.id, remote); err != nil {
+		revision, err := l.awaiting(item.id)
+		if err != nil {
 			retry = append(retry, item)
+			continue
+		}
+		err = l.reinsertBlock(v, item.id, remote)
+		if err == nil {
+			item.branch.done()
+			continue
+		}
+		if errors.Is(err, disk.ErrMissing) || errors.Is(err, ErrHistoryPending) {
+			// A lost body has nothing left to pin and must not stop mining.
+			if !item.missing {
+				item.branch.done()
+				item.branch, item.missing = nil, true
+				l.mu.Lock()
+				l.reinsertion.Unavailable++
+				l.mu.Unlock()
+			}
+			l.postpone(revision, err)
+		} else {
 			result = err
 		}
+		retry = append(retry, item)
 	}
+	var dropped []detachedBlock
 	l.mu.Lock()
 	l.detached = append(retry, l.detached...)
-	if len(l.detached) > transaction.MaxTransactionValidityBlocks {
-		l.detached = l.detached[:transaction.MaxTransactionValidityBlocks]
+	if n := transaction.MaxTransactionValidityBlocks; len(l.detached) > n {
+		l.detached, dropped = l.detached[:n:n], l.detached[n:]
 		result = validation.ErrCapacity
 	}
 	if result == nil {
@@ -367,6 +486,9 @@ func (l *Ledger) retryDetached(remote bool) {
 		l.issues["detached"] = result
 	}
 	l.mu.Unlock()
+	for _, item := range dropped {
+		item.branch.done()
+	}
 }
 
 func (l *Ledger) reinsertBlock(v *state.View, id state.Hash, remote bool) error {
@@ -417,16 +539,39 @@ func (l *Ledger) reinsertBlock(v *state.View, id state.Hash, remote bool) error 
 }
 
 // Branch keeps one private, validated cursor across download pages.
-// A cursor is owned by a single synchronization worker.
+// A cursor is owned by a single synchronization worker. Its last staged block
+// stays pinned until the branch activates or the owner calls Close.
 type Branch struct {
 	l          *Ledger
 	base, view *state.View
 	fork       uint64
 	validated  uint64
+	release    func()
 }
 
 // A cursor holds no admission between pages. Each Adopt joins independently.
 func (l *Ledger) Branch() *Branch { return &Branch{l: l} }
+
+// Close releases the pinned history. It is idempotent and leaves the cursor
+// usable. A nil cursor holds nothing.
+func (c *Branch) Close() {
+	if c == nil || c.release == nil {
+		return
+	}
+	c.release()
+	c.release = nil
+}
+
+// protect pins a stored block before releasing the previous pin.
+func (c *Branch) protect(id state.Hash) error {
+	release, err := c.l.db.ProtectHistory(id)
+	if err != nil {
+		return err
+	}
+	c.Close()
+	c.release = release
+	return nil
+}
 
 // Resume returns a locator anchor only for the exact active view and a
 // still-linked, retained side path. It never stages or publishes a prefix.
@@ -468,7 +613,9 @@ func (c *Branch) ResumeChecked() (state.Hash, uint64, bool, error) {
 // Adopt evaluates a contiguous historical branch as one unit. Individual
 // validated records may survive interruption, but the active tip changes once.
 func (l *Ledger) Adopt(frames [][]byte) error {
-	return l.Branch().Adopt(frames)
+	c := l.Branch()
+	defer c.Close()
+	return c.Adopt(frames)
 }
 
 func (c *Branch) Adopt(frames [][]byte) error {
@@ -527,6 +674,16 @@ func (c *Branch) adopt(count int, get func(int) (*disk.Frame, error)) error {
 		if err := l.db.StageFrame(frame, v, r.View(), i == count-1); err != nil {
 			return err
 		}
+		if err := c.protect(frame.Hash()); err != nil {
+			return err
+		}
+		// Only the last frame has an intent before its pin. Restore any other
+		// body that expired in between. A retained body is not rewritten.
+		if i < count-1 {
+			if err := l.db.StageFrame(frame, v, r.View(), false); err != nil {
+				return err
+			}
+		}
 		l.mu.Lock()
 		l.dirty = true
 		delete(l.retries, frame.Hash())
@@ -539,6 +696,7 @@ func (c *Branch) adopt(count int, get func(int) (*disk.Frame, error)) error {
 	c.base, c.view, c.fork = base, v, fork
 	if l.View() == v {
 		c.base, c.fork = v, v.Height()
+		c.Close()
 	}
 	return nil
 }
@@ -561,10 +719,10 @@ func (l *Ledger) CompareTip(id state.Hash) (Comparison, error) {
 		return Comparison{}, disk.ErrClosed
 	}
 	defer l.end()
-	return l.compareTip(id)
+	return l.compareTip(id, true)
 }
 
-func (l *Ledger) compareTip(id state.Hash) (Comparison, error) {
+func (l *Ledger) compareTip(id state.Hash, remote bool) (Comparison, error) {
 	base := l.View()
 	rec, err := l.db.Record(id)
 	if err != nil {
@@ -579,6 +737,9 @@ func (l *Ledger) compareTip(id state.Hash) (Comparison, error) {
 	if !c.Better {
 		return c, l.db.Resolve(id)
 	}
+	if _, gap := l.missing(base, id); gap && !remote {
+		return c, ErrHistoryPending
+	}
 	v, fork, err := l.resolve(base, id, true)
 	if err != nil {
 		return c, err
@@ -586,10 +747,35 @@ func (l *Ledger) compareTip(id state.Hash) (Comparison, error) {
 	return c, l.publish(base, v, fork)
 }
 
-func (l *Ledger) recoverPending() error {
+// recoverPending resolves every intent with local data in sequence order and
+// returns the others. Only recoverHistory asks a source for their bodies.
+func (l *Ledger) recoverPending() ([]state.Hash, error) {
+	var missing []state.Hash
 	var result error
 	for _, id := range l.db.Pending() {
-		if _, err := l.compareTip(id); err != nil {
+		_, err := l.compareTip(id, false)
+		if errors.Is(err, ErrHistoryPending) {
+			missing = append(missing, id)
+		} else if err != nil {
+			result = errors.Join(result, fmt.Errorf("%x: %w", id, err))
+			if errors.Is(err, disk.ErrUncertain) {
+				return nil, result
+			}
+		}
+	}
+	return missing, result
+}
+
+func (l *Ledger) recoverHistory(ids []state.Hash) error {
+	var result error
+	for _, id := range ids {
+		gap, _ := l.missing(l.View(), id)
+		revision, err := l.awaiting(gap)
+		if err == nil {
+			_, err = l.compareTip(id, true)
+			l.postpone(revision, err)
+		}
+		if err != nil {
 			result = errors.Join(result, fmt.Errorf("%x: %w", id, err))
 			if errors.Is(err, disk.ErrUncertain) {
 				break

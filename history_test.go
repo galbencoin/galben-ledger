@@ -120,6 +120,7 @@ func TestPrunedCommonHistory(t *testing.T) {
 		t.Fatal("missing validated branch dependency", comparison, err)
 	}
 	online = true
+	l.WakeHistory()
 	check(t, l.Process())
 	if l.View().Tip() != parent.Tip() || l.HasPendingActivation() || !bytes.Equal(l.View().Metadata(), parent.Metadata()) {
 		t.Fatal("replay mismatch")
@@ -367,6 +368,7 @@ func TestUncertainForkRecovery(t *testing.T) {
 				if reopened.View().Tip() != parent.Tip() || reopened.HasPendingActivation() || uint64(reopened.ReinsertionStats().Accepted) != want || uint64(len(must(reopened.Transactions()))) != want {
 					t.Fatal("incorrect fork replay or repeated payment", reopened.ReinsertionStats())
 				}
+				checkBodies(t, reopened)
 				check(t, reopened.View().Audit())
 				check(t, reopened.Close())
 				want = 0

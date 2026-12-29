@@ -335,6 +335,7 @@ func TestDeepForkAndRecovery(t *testing.T) {
 	if l.View().Tip() != remote.View().Tip() {
 		t.Fatal("generation switch")
 	}
+	checkBodies(t, l)
 }
 
 func TestConcurrentAccess(t *testing.T) {
@@ -1130,6 +1131,7 @@ func TestDetachedPaymentCapacity(t *testing.T) {
 					t.Fatal("missing or repeated payment", stats)
 				}
 			}
+			checkBodies(t, l)
 			check(t, l.View().Audit())
 		})
 	}
@@ -1354,6 +1356,121 @@ func TestAdmissionAcrossPublication(t *testing.T) {
 		if !bytes.Equal(must(transaction.Marshal(got[i])), must(transaction.Marshal(want[i]))) {
 			t.Fatal("transaction or arrival order differs", i)
 		}
+	}
+}
+
+func (f *fixture) spend(key *identity.PrivateKey, to state.Address, ts uint64, value, fee string) *transaction.Transfer {
+	tx := must(transaction.NewTransfer(ts, 20, key.PublicKey(), transaction.Recipient{RecipientAddress: to, Amount: amount(value)}, amount(fee)))
+	ctx := transaction.Context{ChainID: f.net.ChainID}
+	if err := ctx.Sign(tx, key); err != nil {
+		panic(err)
+	}
+	return tx
+}
+
+// Local retries must use the classification of the pool, which adds up the
+// payments of the sender, and not the result for one isolated payment.
+func TestCheckTransactionUsesPoolFunding(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	if r := l.Add(f.withdraw(identity.DeriveAddress(f.key.PublicKey()))); r.Status != validation.Valid {
+		t.Fatal(r)
+	}
+	f.mine(t, l, f.key)
+	first := f.spend(f.key, state.Address{5}, 1, "0.06", "0.00001")
+	second := f.spend(f.key, state.Address{5}, 2, "0.06", "0.00001")
+	if r := l.CheckTransaction(second); r.Status != validation.Valid {
+		t.Fatal("isolated payment", r)
+	}
+	if r := l.Add(first); r.Status != validation.Valid {
+		t.Fatal(r)
+	}
+	if r := l.Add(second); r.Status != validation.PendingFunding || !errors.Is(r.Err, state.ErrBalance) {
+		t.Fatal("overspent admission", r)
+	}
+	if r := l.CheckTransaction(first); r.Status != validation.Valid {
+		t.Fatal(r)
+	}
+	if r := l.CheckTransaction(second); r.Status != validation.PendingFunding || !errors.Is(r.Err, state.ErrBalance) {
+		t.Fatal("pool classification ignored", r)
+	}
+}
+
+func TestSenderOrderAcrossBlocks(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	key := must(identity.GenerateKey())
+	sender := identity.DeriveAddress(key.PublicKey())
+	ctx := transaction.Context{ChainID: f.net.ChainID}
+	// A chained payment waits for its credit and both share a block.
+	chained := f.spend(key, state.Address{5}, 0, "0.04", "0.00001")
+	if r := l.Add(chained); r.Status != validation.PendingFunding {
+		t.Fatal(r)
+	}
+	if r := l.Add(f.withdraw(sender)); r.Status != validation.Valid {
+		t.Fatal(r)
+	}
+	f.mine(t, l, f.key)
+	if len(must(l.Transactions())) != 0 {
+		t.Fatal("chained payment not mined with its credit")
+	}
+	older := f.spend(key, state.Address{5}, 1, "0.04", "0.00001")
+	newer := f.spend(key, state.Address{5}, 2, "0.04", "0.00002")
+	for _, tx := range []*transaction.Transfer{newer, older} {
+		if r := l.Add(tx); r.Status != validation.Valid && r.Status != validation.PendingFunding {
+			t.Fatal(r)
+		}
+	}
+	f.mine(t, l, f.key)
+	if l.PoolRaw(must(ctx.Hash(older))) != nil || l.PoolRaw(must(ctx.Hash(newer))) == nil {
+		t.Fatal("newer payment invalidated the older one")
+	}
+	if r := l.Add(must(transaction.NewGenesisWithdrawal(f.now, 20, f.source, transaction.Recipient{RecipientAddress: sender, Amount: amount("0.1")}))); r.Status != validation.Valid {
+		t.Fatal(r)
+	}
+	f.mine(t, l, f.key)
+	if len(must(l.Transactions())) != 0 || l.View().Balance(state.Address{5}) != amount("0.12") {
+		t.Fatal("remaining payment not mined")
+	}
+}
+
+// Readers no longer hold mu, so the tip can change under them.
+func TestPoolReadersAcrossPublication(t *testing.T) {
+	f := setup(t)
+	frames := f.history(t, 8, f.key)
+	f.now = 8 * block.MinimumBlockInterval
+	l := f.open(t, nil)
+	for i := range byte(8) {
+		if r := l.Add(f.withdraw(state.Address{100 + i})); r.Status != validation.Valid {
+			t.Fatal(r)
+		}
+	}
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 2 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if _, err := l.Transactions(); err != nil {
+					t.Error(err)
+				}
+				if job, err := l.Build(f.key.PublicKey(), identity.Address{99}, nil); err != nil || job == nil {
+					t.Error("missing job", err)
+				}
+			}
+		})
+	}
+	for i := range frames {
+		check(t, l.Adopt(frames[:i+1]))
+	}
+	close(done)
+	readers.Wait()
+	if l.View().Height() != 8 || len(must(l.Transactions())) != 8 {
+		t.Fatal("publication or pool changed", l.View().Height())
 	}
 }
 

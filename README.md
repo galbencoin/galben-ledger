@@ -38,7 +38,9 @@ A background task prunes storage. The owner must call `Process` periodically, be
 
 The ledger activates a branch only when it has more accumulated work than the active tip, or the same work and a greater height. It validates every block of the branch before changing the active tip, and the change is durable before it becomes visible. Individual transactions from detached blocks return to the pool when they are still valid.
 
-A reorganization can start at any depth. If a required block body has been pruned, the ledger requests it through the fetch callback passed to `Open`, or the one set later with `SetFetcher` or `SetHistoryFetcher`. Until a source answers, the affected branch reports `ErrHistoryPending`.
+A reorganization can start at any depth. If a required block body has been pruned, the ledger requests it through the fetch callback passed to `Open`, or the one set later with `SetFetcher` or `SetHistoryFetcher`. Until a source answers, the affected branch reports `ErrHistoryPending`. `Process` retries each missing body after a delay of one second to one minute, and `WakeHistory` clears these delays when a new source appears.
+
+`Branch` returns a cursor for adopting a branch in several calls. The cursor protects its blocks from pruning until the branch activates. Call its `Close` method when the cursor is no longer needed.
 
 ## Failures
 

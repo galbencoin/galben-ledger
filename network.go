@@ -75,7 +75,21 @@ func (l *Ledger) CheckTransaction(tx transaction.Transaction) validation.Result 
 		return validation.Result{Err: disk.ErrClosed}
 	}
 	defer l.end()
-	return l.validator.ValidateTransaction(l.View(), tx, l.now())
+	v := l.View()
+	r := l.validator.ValidateTransaction(v, tx, l.now())
+	if r.Status != validation.Valid {
+		return r
+	}
+	// The pool also accounts for the other payments of the sender.
+	ctx := transaction.Context{ChainID: v.Config().ChainID}
+	id, err := ctx.Hash(tx)
+	if err != nil {
+		return validation.Result{Err: err}
+	}
+	if l.pool.PendingFunding(id) {
+		return validation.Result{Status: validation.PendingFunding, Err: state.ErrBalance}
+	}
+	return r
 }
 
 func (l *Ledger) HasPendingActivation() bool {
