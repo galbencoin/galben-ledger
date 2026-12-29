@@ -55,7 +55,7 @@ func (l *Ledger) submit(raw []byte, expected *state.View) validation.Result {
 
 	if parent == nil {
 		if errors.Is(r.Err, state.ErrContext) || errors.Is(r.Err, ErrDeferred) {
-			deferred := l.queue.DeferContext(raw)
+			deferred := l.queue.DeferContext(l.initial.Config(), raw)
 			if deferred.Status != validation.MissingContext {
 				return deferred
 			}
@@ -370,6 +370,13 @@ func (l *Ledger) Process() error {
 		l.mu.Lock()
 		if l.queue.Retire(id) {
 			delete(l.pending, id)
+			delete(l.retries, id)
+			l.mu.Unlock()
+			continue
+		}
+		// A live reservation keeps the family open after its last frame
+		// expires. Wait for a frame before requesting more history.
+		if !l.queue.HasParent(id) {
 			delete(l.retries, id)
 			l.mu.Unlock()
 			continue

@@ -625,7 +625,7 @@ func TestLocalRecoveryReducedLimits(t *testing.T) {
 				if r := q.Submit(l.View(), frames[1]); r.Status != validation.ResourceLimit {
 					t.Fatal("oversized recovery allowed normal admission", r)
 				}
-				if r := q.DeferContext(frames[1]); r.Status != validation.ResourceLimit {
+				if r := q.DeferContext(l.initial.Config(), frames[1]); r.Status != validation.ResourceLimit {
 					t.Fatal("oversized recovery allowed deferred admission", r)
 				}
 			}
@@ -698,5 +698,27 @@ func TestLocalRecoveryBeforeRemoteAdmission(t *testing.T) {
 	check(t, l.Process())
 	if l.HasPendingActivation() || len(l.db.LocalCandidates()) != 0 {
 		t.Fatal("remaining local was not recovered")
+	}
+}
+
+func TestProcessPreservesReservation(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	parent := l.View()
+	first, second := f.seal(l), f.seal(l)
+	var b block.Block
+	check(t, b.UnmarshalBinary(first))
+	if !l.Reserve(b.Header, b.Hash) {
+		t.Fatal("reservation")
+	}
+	// Simulate a scheduled family whose last frame expired during Sweep.
+	l.pending[parent.Tip()] = 1
+	check(t, l.Process())
+	f.now = block.MinimumBlockInterval
+	if r := l.Submit(second); r.Status != validation.Valid || l.View() != parent {
+		t.Fatal("sibling bypassed reservation", r)
+	}
+	if r := l.Submit(first); r.Status != validation.Valid || l.View().Tip() != b.Hash {
+		t.Fatal("lost original priority", r)
 	}
 }

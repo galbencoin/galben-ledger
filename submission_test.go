@@ -226,7 +226,7 @@ func TestHistoryRequestDelay(t *testing.T) {
 	expect(1)
 	// A child waiting for the same body shares its delay.
 	child := f.history(t, 1, f.key)[0]
-	if r := l.queue.DeferContext(child); r.Status != validation.MissingContext {
+	if r := l.queue.DeferContext(l.initial.Config(), child); r.Status != validation.MissingContext {
 		t.Fatal(r)
 	}
 	expect(1)

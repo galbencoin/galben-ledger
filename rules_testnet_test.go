@@ -9,6 +9,7 @@ import (
 
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/identity"
+	"galben.org/node/internal/mempool"
 	"galben.org/node/internal/monetary"
 	"galben.org/node/internal/transaction"
 	"galben.org/node/internal/validation"
@@ -173,5 +174,90 @@ func TestReducedBlockSizeKeepsSenderOrder(t *testing.T) {
 		if left == 1 && l.PoolRaw(must(ctx.Hash(newer))) == nil {
 			t.Fatal("newer payment mined first")
 		}
+	}
+}
+
+func TestStakeAdmissionAndRebase(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		count, extra int
+	}{
+		{"no slot", 3, transaction.TransferSize},
+		{"no bytes", 4, 0},
+		{"one byte short", 4, transaction.GenesisWithdrawalSize - 1},
+		{"exact withdrawal", 4, transaction.GenesisWithdrawalSize},
+		{"exact transfer", 4, transaction.TransferSize},
+		{"exact batch", 4, transaction.BatchTransferBaseSize + 2*transaction.RecipientSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			r := block.DefaultRules()
+			r.StakeActivationHeight = 2
+			r.MaxTransactionsPerBlock = tc.count
+			r.MaxBlockSize = block.MinOrdinaryBlockSize + transaction.StakeDepositSize + tc.extra
+			check(t, block.ValidateRules(r))
+			f.net.Rules = r
+			l := f.open(t, nil)
+			before := l.View()
+			f.mine(t, l, f.key)
+			after := l.View()
+			recipients := []transaction.Recipient{{RecipientAddress: identity.Address{8}, Amount: amount("0.1")}, {RecipientAddress: identity.Address{9}, Amount: amount("0.1")}}
+			batch := must(transaction.NewBatchTransfer(0, 20, f.key.PublicKey(), recipients, amount("0.0001")))
+			ctx := transaction.Context{ChainID: f.net.ChainID}
+			check(t, ctx.Sign(batch, f.key))
+			for _, tx := range []transaction.Transaction{f.withdraw(identity.Address{1}), f.transfer(identity.Address{2}, "0.0001"), batch} {
+				pool := mempool.New(l.validator, before, 1<<20)
+				want := validation.PendingFunding
+				if _, ok := tx.(*transaction.GenesisWithdrawal); ok {
+					want = validation.Valid
+				}
+				size := len(must(transaction.Marshal(tx)))
+				beforeStatus := want
+				if size > transaction.StakeDepositSize+tc.extra {
+					beforeStatus = validation.Invalid
+				}
+				if got := pool.Add(tx, f.now); got.Status != beforeStatus {
+					t.Fatal("before stake", got)
+				}
+				pool.Rebase(after, nil, f.now)
+				entries, _, err := pool.Snapshot(after.Tip())
+				check(t, err)
+				fits := tc.count > 3 && size <= tc.extra
+				if (len(entries) == 1) != fits {
+					t.Fatalf("%T retained %d, fits %v", tx, len(entries), fits)
+				}
+				got := l.validator.ValidateTransaction(after, tx, f.now)
+				if fits && got.Status != want || !fits && (got.Status != validation.Invalid || got.Err != transaction.ErrFormat) {
+					t.Fatalf("%T: %v", tx, got)
+				}
+				pool.Rebase(before, []transaction.Transaction{tx}, f.now)
+				entries, _, err = pool.Snapshot(before.Tip())
+				check(t, err)
+				if (len(entries) == 1) != (beforeStatus != validation.Invalid) {
+					t.Fatal("reinsertion", len(entries))
+				}
+			}
+		})
+	}
+}
+
+func TestStakeRebaseDiscardsIneligibleRetry(t *testing.T) {
+	f := setup(t)
+	r := block.DefaultRules()
+	r.StakeActivationHeight = 2
+	r.MaxTransactionsPerBlock = 3
+	f.net.Rules = r
+	l := f.open(t, nil)
+	before := l.View()
+	// The withdrawal fits the retry queue but exceeds the withdrawal quota.
+	pool := mempool.New(l.validator, before, 1024)
+	pool.Rebase(before, []transaction.Transaction{f.withdraw(identity.Address{1})}, 0)
+	if stats := pool.ReinsertionStats(); stats.Waiting != 1 {
+		t.Fatal(stats)
+	}
+	f.mine(t, l, f.key)
+	pool.Rebase(l.View(), nil, f.now)
+	if stats := pool.ReinsertionStats(); stats.Waiting != 0 || stats.WaitingBytes != 0 || stats.Discarded != 1 || stats.Expired != 0 || stats.Premature != 0 {
+		t.Fatal(stats)
 	}
 }
