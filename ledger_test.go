@@ -232,6 +232,28 @@ func TestPoolMiningRestart(t *testing.T) {
 	}
 }
 
+func waitForBarrier(t *testing.T, entered <-chan struct{}, done <-chan error) {
+	t.Helper()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatal("worker exited before reaching the barrier", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not reach the barrier")
+	}
+}
+
+func waitForWorker(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not finish after release")
+		return nil
+	}
+}
+
 func TestDeepForkAndRecovery(t *testing.T) {
 	f := setup(t)
 	other := *f
@@ -284,6 +306,8 @@ func TestDeepForkAndRecovery(t *testing.T) {
 	}
 	supplied = frames[0]
 	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
 	l.SetFetcher(func(h state.Hash) ([]byte, func(), error) {
 		close(entered)
 		<-resume
@@ -291,7 +315,7 @@ func TestDeepForkAndRecovery(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	go func() { done <- l.Adopt(frames[1:2]) }()
-	<-entered
+	waitForBarrier(t, entered, done)
 	reader := make(chan *state.View, 1)
 	go func() { reader <- l.View() }()
 	select {
@@ -302,8 +326,8 @@ func TestDeepForkAndRecovery(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Error("blocked reader")
 	}
-	close(resume)
-	check(t, <-done)
+	unblock()
+	check(t, waitForWorker(t, done))
 	l.SetFetcher(nil)
 	bad := bytes.Clone(frames[5])
 	bad[len(bad)-1] ^= 1
@@ -544,6 +568,8 @@ func TestFetchOutsidePublication(t *testing.T) {
 	f := setup(t)
 	l := f.open(t, nil)
 	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
 	released := make(chan struct{})
 	l.SetFetcher(func(id state.Hash) ([]byte, func(), error) {
 		close(entered)
@@ -552,17 +578,17 @@ func TestFetchOutsidePublication(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	go func() { _, err := l.replay(l.View(), state.Hash{1}, false); done <- err }()
-	<-entered
+	waitForBarrier(t, entered, done)
 	view := make(chan *state.View, 1)
 	go func() { view <- l.View() }()
 	select {
 	case <-view:
 	case <-time.After(2 * time.Second):
-		close(resume)
+		unblock()
 		t.Fatal("blocked reader")
 	}
-	close(resume)
-	if !errors.Is(<-done, block.ErrHash) {
+	unblock()
+	if !errors.Is(waitForWorker(t, done), block.ErrHash) {
 		t.Fatal("wrong frame")
 	}
 	select {
@@ -621,7 +647,7 @@ func TestBranchProfiles(t *testing.T) {
 		workers, p2p            int
 		index                   bool
 	}{
-		{"limited", 5, 32, 32, 288, 1, 384, false}, {"limitedArchive", 0, 32, 32, 288, 1, 384, false}, {"reference", 0, 128, 256, 512, 2, 768, false}, {"large", 0, 512, 512, 1024, 4, 1536, true}, {"largePruned", 5, 512, 512, 1024, 4, 1536, true},
+		{"limited", 5, 32, 32, 288, 1, config.MinTransferMiB, false}, {"limitedArchive", 0, 32, 32, 288, 1, config.MinTransferMiB, false}, {"reference", 0, 128, 256, 512, 2, config.MinTransferMiB, false}, {"large", 0, 512, 512, 1024, 4, 1536, true}, {"largePruned", 5, 512, 512, 1024, 4, 1536, true},
 	} {
 		t.Run(profile.name, func(t *testing.T) {
 			c := f.cfg
@@ -996,14 +1022,10 @@ func TestLocalReconciliationRevision(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	go func() { done <- l.Process() }()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("recovery did not reach queue admission")
-	}
+	waitForBarrier(t, started, done)
 	must(l.db.SaveLocal(second, 2, frames[1]))
 	unblock()
-	check(t, <-done)
+	check(t, waitForWorker(t, done))
 	l.queue.SetHistoryProtector(l.db.ProtectHistory)
 	if l.queue.ReadySize(first) == 0 || l.queue.ReadySize(second) != 0 {
 		t.Fatal("unexpected initial snapshot")

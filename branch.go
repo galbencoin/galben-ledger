@@ -371,6 +371,7 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 			}
 			if len(l.detached) >= transaction.MaxTransactionValidityBlocks {
 				l.issues["detached"] = validation.ErrCapacity
+				l.reinsertion.DroppedBlocks += old.Height() - h + 1
 				break
 			}
 			l.detached = append(l.detached, detachedBlock{id: id, height: h, branch: branch})
@@ -389,15 +390,18 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 
 // Unavailable counts displaced blocks first found without a local body.
 // They are retried until they expire and do not raise a maintenance error.
+// DroppedBlocks counts blocks skipped due to queue capacity since Open.
 type ReinsertionStats struct {
 	mempool.ReinsertionStats
-	ReadErrors, Unavailable uint64
+	ReadErrors, Unavailable, DroppedBlocks uint64
 }
 
 func (l *Ledger) ReinsertionStats() ReinsertionStats {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return ReinsertionStats{ReinsertionStats: l.pool.ReinsertionStats(), ReadErrors: l.reinsertion.ReadErrors, Unavailable: l.reinsertion.Unavailable}
+	stats := l.reinsertion
+	stats.ReinsertionStats = l.pool.ReinsertionStats()
+	return stats
 }
 
 type detachedBlock struct {
@@ -478,6 +482,7 @@ func (l *Ledger) retryDetached(remote bool) {
 	l.detached = append(retry, l.detached...)
 	if n := transaction.MaxTransactionValidityBlocks; len(l.detached) > n {
 		l.detached, dropped = l.detached[:n:n], l.detached[n:]
+		l.reinsertion.DroppedBlocks += uint64(len(dropped))
 		result = validation.ErrCapacity
 	}
 	if result == nil {

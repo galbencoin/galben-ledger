@@ -459,6 +459,7 @@ func (l *Ledger) process(id state.Hash) error {
 		l.queue.Confirm(b.Hash)
 		if l.View() == r.View() {
 			base = r.View()
+			fork = parent.Height()
 		}
 	}
 	l.mu.Lock()

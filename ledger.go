@@ -134,12 +134,12 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 		last = l.waiting[len(l.waiting)-1].Order
 	}
 	l.queue.SetLocalStore(db.SaveLocal, db.DropLocal, last)
-	l.queue.SetRecoveryGuard(func(parent, id state.Hash, now uint64, admitted func(state.Hash) bool) bool {
+	l.queue.SetRecoveryGuard(func(parent, id state.Hash, through uint64, admitted func(state.Hash) bool) bool {
 		if db.LocalLimitError() == nil {
 			return false
 		}
 		for _, c := range db.LocalCandidates() {
-			if c.Parent == parent && c.ID != id && c.Activation <= now && !admitted(c.ID) {
+			if c.Parent == parent && c.ID != id && c.Activation <= through && !admitted(c.ID) {
 				return true
 			}
 		}

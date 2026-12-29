@@ -34,9 +34,15 @@ A background task prunes storage. The owner must call `Process` periodically, be
 - `Add` only admits a transaction to the local pool. The host is responsible for relaying it.
 - `CompleteFresh` rejects outdated jobs with `ErrStaleMiningJob`. `Complete` does not apply the refresh check.
 
+## Recovering local blocks
+
+If a restart reduces the pending block count or byte budget below the stored backlog, the ledger restores eligible local blocks in batches. A new sibling can receive `ResourceLimit` even before activation if an earlier stored sibling will be eligible by then. Retry after `Process` frees capacity. A single oversized inherited block can be restored into an empty queue. Recovery preserves the original arrival order for equal work and does not change the active chain tie-break rule.
+
 ## Branch adoption
 
-The ledger activates a branch only when it has more accumulated work than the active tip, or the same work and a greater height. It validates every block of the branch before changing the active tip, and the change is durable before it becomes visible. Individual transactions from detached blocks return to the pool when they are still valid.
+The ledger activates a branch only when it has more accumulated work than the active tip, or the same work and a greater height. It validates every block of the branch before changing the active tip, and the change is durable before it becomes visible. The ledger tries to return eligible transactions from detached blocks to the pool.
+
+The reinsertion queue holds at most `transaction.MaxTransactionValidityBlocks` detached blocks. `ReinsertionStats().DroppedBlocks` counts blocks omitted because the queue was full, including overflow when retries merge with newly detached blocks. It counts blocks, not individual transactions. The count survives successful retries and resets when the ledger reopens.
 
 A reorganization can start at any depth. If a required block body has been pruned, the ledger requests it through the fetch callback passed to `Open`, or the one set later with `SetFetcher` or `SetHistoryFetcher`. Until a source answers, the affected branch reports `ErrHistoryPending`. `Process` retries each missing body after a delay of one second to one minute, and `WakeHistory` clears these delays when a new source appears.
 
