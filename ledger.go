@@ -109,10 +109,17 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	} else if err != nil {
 		return nil, err
 	}
-	if _, err = db.Block(initial.Tip()); err != nil {
+	if _, err = db.Block(initial.Tip()); errors.Is(err, disk.ErrDamaged) {
+		var frame *disk.Frame
+		if frame, err = disk.DecodeFrame(raw); err == nil {
+			err = db.Repair(frame)
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
-	if _, err = db.Block(active.Tip()); err != nil {
+	// The state does not depend on this body. Process requests a valid copy.
+	if _, err = db.Block(active.Tip()); err != nil && !errors.Is(err, disk.ErrDamaged) {
 		return nil, err
 	}
 	validator, err := validation.New(c.Validation)

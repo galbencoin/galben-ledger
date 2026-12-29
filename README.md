@@ -46,11 +46,15 @@ The reinsertion queue holds at most `transaction.MaxTransactionValidityBlocks` d
 
 A reorganization can start at any depth. If a required block body has been pruned, the ledger requests it through the fetch callback passed to `Open`, or the one set later with `SetFetcher` or `SetHistoryFetcher`. Until a source answers, the affected branch reports `ErrHistoryPending`. `Process` retries each missing body after a delay of one second to one minute, and `WakeHistory` clears these delays when a new source appears.
 
+A body that fails its checksum is requested in the same way and replaced in storage after verification. `Process` requests at most one of these bodies per call. Damaged undo data makes a reorganization replay the chain from genesis, as when the data has been pruned.
+
 `Branch` returns a cursor for adopting a branch in several calls. The cursor protects its blocks from pruning until the branch activates. Call its `Close` method when the cursor is no longer needed.
 
 ## Failures
 
 If the result of a durable write is uncertain, the ledger stops accepting operations. Close it and open it again to recover. `MaintenanceError` reports this condition and any other background error.
+
+`MaintenanceError` also names one damaged block body until a valid copy replaces it. The error matches both `disk.ErrDamaged` and `ErrHistoryPending`. The damaged body can belong to the active tip, and the ledger still opens because the state does not depend on it.
 
 ## Requirements
 

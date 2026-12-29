@@ -28,6 +28,10 @@ type DependencyError struct {
 	Err error
 }
 
+func unavailable(id state.Hash, err error) *DependencyError {
+	return &DependencyError{id, fmt.Errorf("%w: %w: %x: %w", state.ErrContext, ErrHistoryPending, id, err)}
+}
+
 func (e *DependencyError) Error() string { return e.Err.Error() }
 func (e *DependencyError) Unwrap() error { return e.Err }
 
@@ -66,8 +70,10 @@ func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 	l.mu.RLock()
 	fetch, history, resolved := l.fetchFrame, l.fetchHistory, l.historyResolved
 	l.mu.RUnlock()
-	if errors.Is(err, disk.ErrMissing) {
+	// A damaged body needs the same external source as a pruned one.
+	if errors.Is(err, disk.ErrMissing) || errors.Is(err, disk.ErrDamaged) {
 		resolved = nil
+		local := err
 		if history != nil {
 			rec, e := l.db.Record(id)
 			if e != nil && !errors.Is(e, disk.ErrMissing) {
@@ -83,7 +89,10 @@ func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 			if release != nil {
 				release()
 			}
-			return nil, nil, &DependencyError{id, fmt.Errorf("%w: %w: %x: %w", state.ErrContext, ErrHistoryPending, id, err)}
+			if errors.Is(local, disk.ErrDamaged) {
+				err = fmt.Errorf("%w: %w", local, err)
+			}
+			return nil, nil, unavailable(id, err)
 		}
 		if release == nil {
 			release = func() {}
@@ -120,6 +129,9 @@ func (l *Ledger) replay(parent *state.View, id state.Hash, save bool) (*state.Vi
 	if r.Status != validation.Valid {
 		return nil, ErrDeferred
 	}
+	if err = l.db.Repair(frame); err != nil {
+		return nil, err
+	}
 	if save {
 		if err = l.db.StageFrame(frame, parent, r.View(), false); err != nil {
 			return nil, err
@@ -133,6 +145,12 @@ func (l *Ledger) ancestor(base *state.View, height uint64) (*state.View, error) 
 	v := base
 	for v.Height() > height {
 		data, err := l.db.Undo(v.Tip())
+		if errors.Is(err, disk.ErrDamaged) {
+			// Without its reference, every later rollback also selects a replay.
+			if err = l.db.DiscardUndo(v.Tip()); err == nil {
+				break
+			}
+		}
 		if errors.Is(err, disk.ErrMissing) {
 			break
 		}
@@ -249,7 +267,7 @@ func (l *Ledger) missing(base *state.View, id state.Hash) (gap state.Hash, found
 		if fork == 0 {
 			return state.Hash{}, false
 		}
-		if r.Body.Length == 0 {
+		if r.Body.Length == 0 || l.db.IsDamaged(id) {
 			gap, found = id, true
 		}
 		id = r.Header.PreviousBlockHash
@@ -260,7 +278,7 @@ func (l *Ledger) missing(base *state.View, id state.Hash) (gap state.Hash, found
 		}
 		// Without undo data the ancestor is replayed from genesis.
 		for h = 1; h <= fork; h++ {
-			if id, r := l.activeRecord(base, h); r.Body.Length == 0 {
+			if id, r := l.activeRecord(base, h); r.Body.Length == 0 || l.db.IsDamaged(id) {
 				return id, true
 			}
 		}
@@ -462,7 +480,7 @@ func (l *Ledger) retryDetached(remote bool) {
 			item.branch.done()
 			continue
 		}
-		if errors.Is(err, disk.ErrMissing) || errors.Is(err, ErrHistoryPending) {
+		if errors.Is(err, disk.ErrMissing) || errors.Is(err, disk.ErrDamaged) || errors.Is(err, ErrHistoryPending) {
 			// A lost body has nothing left to pin and must not stop mining.
 			if !item.missing {
 				item.branch.done()
@@ -662,6 +680,13 @@ func (c *Branch) adopt(count int, get func(int) (*disk.Frame, error)) error {
 			if c.base == base && c.view != nil && c.view.Tip() == h.PreviousBlockHash {
 				v, fork = c.view, c.fork
 			} else {
+				// Pin a known parent first, so that maintenance cannot remove
+				// the bodies that resolve restores.
+				if _, e := l.db.Record(h.PreviousBlockHash); e == nil {
+					if err = c.protect(h.PreviousBlockHash); err != nil {
+						return err
+					}
+				}
 				v, fork, err = l.resolve(base, h.PreviousBlockHash, true)
 			}
 			if err != nil {
@@ -676,6 +701,9 @@ func (c *Branch) adopt(count int, get func(int) (*disk.Frame, error)) error {
 			return ErrDeferred
 		}
 		c.validated++
+		if err := l.db.Repair(frame); err != nil {
+			return err
+		}
 		if err := l.db.StageFrame(frame, v, r.View(), i == count-1); err != nil {
 			return err
 		}
@@ -745,6 +773,12 @@ func (l *Ledger) compareTip(id state.Hash, remote bool) (Comparison, error) {
 	if _, gap := l.missing(base, id); gap && !remote {
 		return c, ErrHistoryPending
 	}
+	// Without an intent, nothing else pins the bodies that resolve restores.
+	release, err := l.db.ProtectHistory(id)
+	if err != nil {
+		return c, err
+	}
+	defer release()
 	v, fork, err := l.resolve(base, id, true)
 	if err != nil {
 		return c, err
@@ -769,6 +803,49 @@ func (l *Ledger) recoverPending() ([]state.Hash, error) {
 		}
 	}
 	return missing, result
+}
+
+// repairDamaged requests at most one damaged body per call, so that several
+// slow requests cannot stall the cycle. The report names a single block.
+func (l *Ledger) repairDamaged() {
+	var result error
+	requested := false
+	for _, id := range l.db.Damaged() {
+		revision, err := l.awaiting(id)
+		if err == nil && requested {
+			err = unavailable(id, disk.ErrDamaged)
+		} else if err == nil {
+			requested = true
+			err = l.repairBody(id)
+			l.postpone(revision, err)
+		}
+		if result == nil {
+			result = err
+		}
+	}
+	l.report("damage", result)
+}
+
+// repairBody needs no state: the header commits to the body and its signatures.
+func (l *Ledger) repairBody(id state.Hash) error {
+	raw, release, err := l.body(id)
+	if errors.Is(err, block.ErrHash) {
+		return unavailable(id, err)
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
+	cfg := l.initial.Config()
+	frame, err := disk.DecodeFrameWithRules(raw, block.RulesFor(cfg))
+	if err == nil {
+		err = frame.Verify(cfg.ChainID, block.RulesFor(cfg))
+	}
+	if err != nil {
+		// Another source can still supply a valid copy.
+		return unavailable(id, err)
+	}
+	return l.db.Repair(frame)
 }
 
 func (l *Ledger) recoverHistory(ids []state.Hash) error {

@@ -405,6 +405,7 @@ func (l *Ledger) Process() error {
 	l.pool.RetryReinsertions(l.now())
 	l.mu.RUnlock()
 	l.retryDetached(true)
+	l.repairDamaged()
 	return errors.Join(recovery, err)
 }
 
