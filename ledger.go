@@ -456,7 +456,11 @@ func (l *Ledger) Build(pk identity.PublicKey, reward identity.Address, stakes []
 		job, err = mining.Build(v, l.pool, pk, reward, stakes, l.now())
 		return err
 	})
-	return job, err
+	if err != nil {
+		return nil, err
+	}
+	job.Ready(l.now())
+	return job, nil
 }
 
 func (l *Ledger) Refresh(j *mining.Job) bool {

@@ -149,6 +149,40 @@ func TestCompleteFresh(t *testing.T) {
 	}
 }
 
+// Construction can take longer than the refresh interval while payments keep
+// arriving. The finished job must still reach the worker.
+func TestSlowBuildKeepsJob(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	pay := identity.DeriveAddress(f.key.PublicKey())
+	interval := uint64(f.cfg.MiningRefresh / time.Second)
+	if interval >= block.MinimumBlockInterval {
+		l.cfg.MiningRefresh, interval = 2*time.Second, 2
+	}
+	reads := 0
+	l.now = func() uint64 {
+		if reads++; reads == 2 {
+			f.now += interval
+			if r := l.pool.Add(f.withdraw(pay), f.now); r.Status != validation.Valid {
+				t.Error(r)
+			}
+		}
+		return f.now
+	}
+	job := must(l.Build(f.key.PublicKey(), pay, nil))
+	if reads != 2 || l.Refresh(job) {
+		t.Fatal("finished job discarded")
+	}
+	f.now += interval - 1
+	if l.Refresh(job) {
+		t.Fatal("premature mempool refresh")
+	}
+	f.now++
+	if !l.Refresh(job) {
+		t.Fatal("mempool refresh")
+	}
+}
+
 func TestPoolMiningRestart(t *testing.T) {
 	f := setup(t)
 	l := f.open(t, nil)
