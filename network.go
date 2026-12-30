@@ -92,13 +92,20 @@ func (l *Ledger) CheckTransaction(tx transaction.Transaction) validation.Result 
 	return r
 }
 
+// HasPendingActivation reports whether a waiting block can replace the active
+// tip. Blocks of branches that would lose the comparison do not count. They are
+// cheap to produce on an old parent. No state is rebuilt here.
 func (l *Ledger) HasPendingActivation() bool {
 	if !l.begin() {
 		return false
 	}
 	defer l.end()
-	ready, _, _ := l.queue.Stats()
-	return ready != 0 || l.db.HasPending()
+	tip, err := activeRank(l.View())
+	return err != nil || l.queue.CanReplace(tip) || l.db.HasPending(tip)
 }
+
+// Promoted returns the deferred blocks accepted since the last call. They were
+// not relayed on arrival, so the host must announce them.
+func (l *Ledger) Promoted() []state.Hash { return l.queue.Promoted() }
 
 func (l *Ledger) MatchBatch(keys []p2p.Short) [][]byte { return l.pool.MatchBatch(keys) }

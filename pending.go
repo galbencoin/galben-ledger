@@ -125,7 +125,7 @@ func (l *Ledger) enqueue(raw []byte) (*state.View, validation.Result) {
 			return nil, validation.Result{Status: validation.Duplicate}
 		}
 	}
-	parent, _, err := l.resolve(base, h.PreviousBlockHash, false)
+	parent, _, err := l.parentView(base, h.PreviousBlockHash, false)
 	if err != nil {
 		return nil, validation.Result{Status: validation.MissingContext, Err: err}
 	}
@@ -140,7 +140,20 @@ func (l *Ledger) enqueue(raw []byte) (*state.View, validation.Result) {
 	if r.Status == validation.PendingActivation || r.Status == validation.PendingValidation || r.Status == validation.Valid {
 		return parent, r
 	}
+	if r.Status == validation.Invalid && r.Err != nil {
+		r.Err = l.invalidFrame(raw, r.Err)
+	}
 	return nil, r
+}
+
+// invalidFrame identifies a frame that failed on top of a validated parent.
+func (l *Ledger) invalidFrame(raw []byte, err error) error {
+	cfg := l.initial.Config()
+	frame, e := disk.DecodeFrameWithRules(raw, block.RulesFor(cfg))
+	if e != nil {
+		return &InvalidBlockError{ID: state.Hash(raw[:block.HashSize]), Err: err}
+	}
+	return invalidBlock(frame, cfg, err)
 }
 
 type retryState struct {
@@ -307,7 +320,7 @@ func (l *Ledger) restoreLocal(c disk.LocalCandidate) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	parent, _, err := l.resolve(l.View(), c.Parent, false)
+	parent, _, err := l.parentView(l.View(), c.Parent, false)
 	if err != nil {
 		return false, err
 	}
@@ -356,6 +369,9 @@ func (l *Ledger) Process() error {
 	// A slow source must not delay families that only need local data.
 	gaps := make(map[state.Hash]state.Hash)
 	for _, id := range ids {
+		if l.waitingTime(id) {
+			continue
+		}
 		if gap, ok := l.missing(base, id); ok {
 			gaps[id] = gap
 		}
@@ -369,7 +385,7 @@ func (l *Ledger) Process() error {
 	for _, id := range ids {
 		l.mu.Lock()
 		if l.queue.Retire(id) {
-			delete(l.pending, id)
+			l.forget(id)
 			delete(l.retries, id)
 			l.mu.Unlock()
 			continue
@@ -384,6 +400,9 @@ func (l *Ledger) Process() error {
 		retry := l.retries[id]
 		revision := l.historyRevision
 		l.mu.Unlock()
+		if l.waitingTime(id) {
+			continue
+		}
 		if l.elapsed().Before(retry.next) {
 			err = errors.Join(err, retry.err)
 			continue
@@ -418,10 +437,15 @@ func (l *Ledger) Process() error {
 
 func (l *Ledger) process(id state.Hash) error {
 	base := l.View()
-	parent, fork, err := l.resolve(base, id, true)
+	parent, fork, err := l.parentView(base, id, true)
 	if err != nil {
 		return err
 	}
+	l.mu.Lock()
+	if l.pending[id] != 0 {
+		l.prepared[id] = true
+	}
+	l.mu.Unlock()
 	var promotion error
 	for _, retry := range l.queue.RetryFuture(parent) {
 		if retry.Status == validation.ResourceLimit || retry.Status == validation.MissingContext {
@@ -474,12 +498,31 @@ func (l *Ledger) process(id state.Hash) error {
 	defer l.mu.Unlock()
 	delete(l.retries, id)
 	if l.queue.Retire(id) {
-		delete(l.pending, id)
+		l.forget(id)
 	}
 	if promotion != nil {
 		return &blockError{error: promotion}
 	}
 	return nil
+}
+
+// waitingTime reports whether a family only waits for the clock. Its parent
+// was rebuilt once, which also restored the bodies that its branch needs. The
+// cost grows with the length of the chain, so do not repeat it on every cycle.
+func (l *Ledger) waitingTime(id state.Hash) bool {
+	l.mu.RLock()
+	prepared := l.prepared[id]
+	l.mu.RUnlock()
+	return prepared && !l.queue.Due(id)
+}
+
+// forget runs with mu held, after the queue has retired the family.
+func (l *Ledger) forget(id state.Hash) {
+	delete(l.pending, id)
+	delete(l.prepared, id)
+	if len(l.pending) == 0 {
+		l.resolved = resolution{}
+	}
 }
 
 func (l *Ledger) order() []state.Hash {

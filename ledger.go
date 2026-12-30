@@ -43,6 +43,8 @@ type Ledger struct {
 	fetch              Fetch
 	now                func() uint64
 	pending            map[state.Hash]uint64
+	prepared           map[state.Hash]bool
+	resolved           resolution
 	sequence           uint64
 	retries, sources   map[state.Hash]retryState
 	elapsed            func() time.Time
@@ -129,7 +131,7 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	if clock == nil {
 		clock = func() uint64 { return uint64(time.Now().Unix()) }
 	}
-	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPendingWithTimeout(clock, c.ReconstructionTimeout), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), now: clock, pending: map[state.Hash]uint64{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
+	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPendingWithTimeout(clock, c.ReconstructionTimeout), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), now: clock, pending: map[state.Hash]uint64{}, prepared: map[state.Hash]bool{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
 	l.queue.SetHistoryProtector(db.ProtectHistory)
 	l.retries, l.sources = make(map[state.Hash]retryState), make(map[state.Hash]retryState)
 	l.elapsed = time.Now

@@ -726,7 +726,8 @@ func TestBranchProfiles(t *testing.T) {
 				check(t, cursor.Adopt([][]byte{frame}))
 			}
 			t.Logf("depth=%d forward=%d replay=%d undo=%d elapsed=%v", depth, cursor.validated, l.replays.Load(), l.rollbacks.Load(), time.Since(start))
-			if cursor.validated != uint64(depth) || l.replays.Load() != 0 || l.rollbacks.Load() != uint64(depth) || l.View() != before {
+			// The branch starts at genesis, whose state needs no rollback.
+			if cursor.validated != uint64(depth) || l.replays.Load() != 0 || l.rollbacks.Load() != 0 || l.View() != before {
 				t.Fatal("prefix replay or displaced tie")
 			}
 			check(t, l.View().Audit())

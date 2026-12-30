@@ -22,15 +22,17 @@ A background task prunes storage. The owner must call `Process` periodically, be
 
 | Area | Functions |
 | --- | --- |
-| Blocks | `Submit`, `Process`, `Block`, `Record`, `ActiveHash`, `Frame` |
+| Blocks | `Submit`, `Process`, `Promoted`, `Block`, `Record`, `ActiveHash`, `Frame` |
 | Branches | `Adopt`, `Branch`, `Compare`, `CompareTip` |
-| State | `View`, `ChainSnapshot`, `NetworkStatus` |
+| State | `View`, `ChainSnapshot`, `NetworkStatus`, `HasPendingActivation` |
 | Transactions | `Add`, `CheckTransaction`, `Transaction`, `Transactions` |
 | Address history | `Movements`, `MovementsPage`, `LatestMovementsPage` |
 | Mining | `Build`, `Refresh`, `CompleteFresh`, `Complete` |
 | Maintenance | `MaintenanceError`, `StorageUsage`, `PruneStats`, `ReinsertionStats` |
 
 - `Transaction` requires the transaction index, and address history requires the address index.
+- `HasPendingActivation` reports a waiting block that can replace the active tip. Blocks with less work, or with the same work and height, do not count.
+- `Promoted` returns, once, the blocks that waited for the local clock and are now valid. The host is responsible for relaying them.
 - `Add` only admits a transaction to the local pool. The host is responsible for relaying it.
 - `CompleteFresh` rejects expired jobs and jobs for another tip with `ErrStaleMiningJob`. A mempool change alone does not make a job stale. `Complete` does not apply this check.
 
@@ -50,7 +52,7 @@ A body that fails its checksum is requested in the same way and replaced in stor
 
 `Branch` returns a cursor for adopting a branch in several calls. The cursor protects its blocks from pruning until the branch activates. Call its `Close` method when the cursor is no longer needed.
 
-A cursor returns `InvalidBlockError` when a block breaks the consensus rules on top of a validated parent. Clock conditions, missing history and storage failures return other errors. If `Committed` is false, the signature or the body does not match the header and another source can still supply a valid copy.
+A cursor and `Submit` return `InvalidBlockError` when a block breaks the consensus rules on top of a validated parent. Clock conditions, missing history and storage failures return other errors. If `Committed` is false, the signature or the body does not match the header and another source can still supply a valid copy.
 
 ## Failures
 

@@ -160,6 +160,9 @@ func (l *Ledger) replay(parent *state.View, id state.Hash, save bool) (*state.Vi
 }
 
 func (l *Ledger) ancestor(base *state.View, height uint64) (*state.View, error) {
+	if height == 0 {
+		return l.initial, nil
+	}
 	v := base
 	for v.Height() > height {
 		data, err := l.db.Undo(v.Tip())
@@ -215,6 +218,35 @@ func viewHash(base *state.View, height uint64) (state.Hash, error) {
 		return state.Hash{}, fmt.Errorf("hash branch header at height %d: %w", height, err)
 	}
 	return id, nil
+}
+
+// resolution is the parent of a waiting family, rebuilt from an active view.
+type resolution struct {
+	base, parent *state.View
+	fork         uint64
+	saved        bool
+}
+
+// parentView reuses the last rebuilt parent while the active view is the same.
+// It retains a single view, so alternative branches cannot pin more memory.
+func (l *Ledger) parentView(base *state.View, id state.Hash, save bool) (*state.View, uint64, error) {
+	l.mu.RLock()
+	last := l.resolved
+	l.mu.RUnlock()
+	if last.base == base && last.parent.Tip() == id && (last.saved || !save) {
+		return last.parent, last.fork, nil
+	}
+	v, fork, err := l.resolve(base, id, save)
+	if err != nil || v == base {
+		return v, fork, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.active == base {
+		// A parent on the active chain has no branch bodies to restore.
+		l.resolved = resolution{base, v, fork, save || fork == v.Height()}
+	}
+	return v, fork, nil
 }
 
 // resolve rebuilds the exact branch from its common ancestor without
@@ -290,7 +322,7 @@ func (l *Ledger) missing(base *state.View, id state.Hash) (gap state.Hash, found
 		}
 		id = r.Header.PreviousBlockHash
 	}
-	for h := base.Height(); h > fork; h-- {
+	for h := base.Height(); fork != 0 && h > fork; h-- {
 		if _, r := l.activeRecord(base, h); len(r.Undo) != 0 {
 			continue
 		}
@@ -390,6 +422,7 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 		return false, err
 	}
 	l.active = v
+	l.resolved = resolution{}
 	l.dirty = true
 	now := l.now()
 	l.pool.Rebase(v, nil, now)
