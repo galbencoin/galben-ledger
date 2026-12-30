@@ -60,11 +60,105 @@ If the result of a durable write is uncertain, the ledger stops accepting operat
 
 `MaintenanceError` also names one damaged block body until a valid copy replaces it. The error matches both `disk.ErrDamaged` and `ErrHistoryPending`. The damaged body can belong to the active tip, and the ledger still opens because the state does not depend on it.
 
+## Flow
+
+A new block follows this path:
+
+```text
+Submit(frame)
+  -> find or rebuild the parent state      parentView, resolve, replay
+  -> validate and queue                    validation.Pending
+  -> wait for the activation time          Process, called by the host
+  -> store with an intent                  disk.Store.Save
+  -> compare with the active tip           chain.Better
+  -> activate                              disk.Store.Activate
+  -> publish the new state                 View, mempool.Rebase
+```
+
+If the parent is unknown, the queue keeps the frame and the network layer looks for the missing branch. Blocks downloaded in order use `Branch.AdoptFrame`, which skips the queue and activates the branch once it wins.
+
+Every `Process` call performs these steps in order:
+
+1. Remove expired reservations and deferred frames.
+2. Finish the stored intents that only need local data, and restore local blocks.
+3. Process each parent with queued work, leaving those that need a download for last.
+4. Request missing history, retry detached transactions and request one damaged body.
+
+## Ports and adapters
+
+| Port | Direction | Adapters |
+| --- | --- | --- |
+| `Fetch`, `SetFetcher` or `SetHistoryFetcher` | Outbound | `galben-p2p-service` downloads the missing body from a peer. Tests use functions in memory. |
+| `clock func() uint64` in `Open` | Outbound | System time by default |
+| `block.Signer` in `Complete` and `CompleteFresh` | Outbound | `*identity.PrivateKey` or an external signer |
+| Hooks of `validation.Pending` | Connected here | `disk.Store` implements them |
+| Ledger methods | Inbound | `galben-p2p-service` for blocks and peers, and `galben-node` for queries, transactions and mining |
+
+The ledger does not open network connections. It connects these internal modules:
+
+| Module | Role |
+| --- | --- |
+| `galben-validation` | Validates candidates and orders them until activation |
+| `galben-storage-disk` | Stores blocks, undo data and the active state |
+| `galben-mempool` | Keeps the unconfirmed transactions |
+| `galben-mining` | Builds and seals jobs |
+| `galben-chain` | Ranks the competing tips |
+| `galben-genesis` | Creates the initial state |
+
+## Example
+
+```go
+package ledger_test
+
+import (
+	"context"
+	"errors"
+	"log"
+	"time"
+
+	"galben.org/node/internal/config"
+	"galben.org/node/internal/ledger"
+	"galben.org/node/internal/protocol"
+)
+
+// run opens a ledger without network sources and drives it until ctx ends.
+func run(ctx context.Context, cfg config.Config, net protocol.NetworkConfig, genesis []byte) (err error) {
+	l, err := ledger.Open(cfg, net, genesis, nil, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, l.Close()) }()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-l.Stopping():
+			return l.MaintenanceError()
+		case <-tick.C:
+			if err := l.Process(); err != nil {
+				log.Print(err)
+			}
+		}
+	}
+}
+```
+
 ## Requirements
 
 - Go 1.27.4 or later, as specified in `go.mod`.
 - The Galben module versions pinned in `go.mod`, from the module cache or a configured proxy. To work on several modules together, add their sibling checkouts to a local Go workspace.
 - The Pebble version pinned in `go.mod`.
+
+## Build
+
+This is a library, so `go build` only checks that it compiles. Build it once for each profile:
+
+```sh
+go build ./...
+go build -tags=testnet ./...
+```
 
 ## Testing
 

@@ -1,3 +1,5 @@
+// Results of submitted blocks and requests for missing history.
+
 package ledger
 
 import (

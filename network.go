@@ -9,6 +9,7 @@ import (
 	"galben.org/node/internal/validation"
 )
 
+// NetworkStatus builds the status message that this node sends to its peers.
 func (l *Ledger) NetworkStatus() p2p.Status {
 	if !l.begin() {
 		return p2p.Status{}
@@ -21,6 +22,8 @@ func (l *Ledger) NetworkStatus() p2p.Status {
 	v.Work().FillBytes(s.Work[:])
 	return s
 }
+
+// Arrival takes a position in the local arrival order.
 func (l *Ledger) Arrival() validation.Arrival {
 	if !l.begin() {
 		return validation.Arrival{}
@@ -28,6 +31,8 @@ func (l *Ledger) Arrival() validation.Arrival {
 	defer l.end()
 	return l.queue.Arrival()
 }
+
+// ReserveArrival reserves a producer slot with a position taken earlier.
 func (l *Ledger) ReserveArrival(h block.Header, id state.Hash, a validation.Arrival) bool {
 	if !l.begin() {
 		return false
@@ -35,6 +40,9 @@ func (l *Ledger) ReserveArrival(h block.Header, id state.Hash, a validation.Arri
 	defer l.end()
 	return l.queue.ReserveArrival(h, id, a)
 }
+
+// Frame returns a block from the queue or from storage, so that peers can
+// also download blocks that wait for activation.
 func (l *Ledger) Frame(id state.Hash) ([]byte, error) {
 	if !l.begin() {
 		return nil, disk.ErrClosed
@@ -45,9 +53,13 @@ func (l *Ledger) Frame(id state.Hash) ([]byte, error) {
 	}
 	return l.db.Block(id)
 }
+
+// PoolPage, PoolRaw and Match give the network access to the pool.
 func (l *Ledger) PoolPage(cursor []byte) []state.ID { return l.pool.Page(cursor) }
 func (l *Ledger) PoolRaw(id state.ID) []byte        { return l.pool.Raw(id) }
 func (l *Ledger) Match(k p2p.Short) []byte          { return l.pool.Match(k) }
+
+// Now returns the ledger clock in Unix seconds, or zero after closing.
 func (l *Ledger) Now() uint64 {
 	if !l.begin() {
 		return 0
@@ -56,6 +68,7 @@ func (l *Ledger) Now() uint64 {
 	return l.now()
 }
 
+// FrameSize returns the length of a block without reading it, or zero.
 func (l *Ledger) FrameSize(id state.Hash) int {
 	if !l.begin() {
 		return 0
@@ -70,6 +83,8 @@ func (l *Ledger) FrameSize(id state.Hash) int {
 	return 0
 }
 
+// CheckTransaction evaluates a transaction against the active state without
+// admitting it to the pool.
 func (l *Ledger) CheckTransaction(tx transaction.Transaction) validation.Result {
 	if !l.begin() {
 		return validation.Result{Err: disk.ErrClosed}
@@ -108,4 +123,5 @@ func (l *Ledger) HasPendingActivation() bool {
 // not relayed on arrival, so the host must announce them.
 func (l *Ledger) Promoted() []state.Hash { return l.queue.Promoted() }
 
+// MatchBatch resolves several short identifiers at once.
 func (l *Ledger) MatchBatch(keys []p2p.Short) [][]byte { return l.pool.MatchBatch(keys) }

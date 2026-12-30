@@ -32,6 +32,13 @@ type Fetch func(state.Hash) ([]byte, error)
 // Disk access and callbacks require admission. In-memory snapshots remain
 // readable during shutdown. Callbacks must return before Close can finish
 // and must not wait for Close themselves.
+//
+// The queue holds validated blocks until their activation time, and pending
+// keeps the parents with queued work in arrival order. The retries and
+// sources maps hold the delays after a failed attempt or a failed download.
+// The detached list contains blocks of abandoned branches whose transactions
+// still have to return to the pool. Active is the published state, and every
+// change to it goes through commitWith.
 type Ledger struct {
 	mu                 sync.RWMutex
 	cfg                config.Config
@@ -73,10 +80,14 @@ type Ledger struct {
 	reinsertion        ReinsertionStats
 }
 
+// Open opens the ledger without a logger. A nil clock selects the system
+// time.
 func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, clock func() uint64) (*Ledger, error) {
 	return OpenWithLogger(c, net, raw, fetch, clock, nil)
 }
 
+// OpenWithLogger opens the storage, restores or initializes the state, and
+// recovers the work that was unfinished when the node stopped.
 func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, clock func() uint64, logger *slog.Logger) (*Ledger, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -89,6 +100,7 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	if err != nil {
 		return nil, err
 	}
+	// Close the database if any of the following steps fails.
 	success := false
 	defer func() {
 		if !success {
@@ -96,6 +108,7 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 		}
 	}()
 	active, err := db.Restore()
+	// New database: store and activate the genesis block.
 	if errors.Is(err, disk.ErrMissing) {
 		var g block.Block
 		if err = g.UnmarshalBinary(raw); err != nil {
@@ -111,6 +124,8 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	} else if err != nil {
 		return nil, err
 	}
+	// The configuration supplies the genesis body, so repair it without a
+	// download.
 	if _, err = db.Block(initial.Tip()); errors.Is(err, disk.ErrDamaged) {
 		var frame *disk.Frame
 		if frame, err = disk.DecodeFrame(raw); err == nil {
@@ -128,10 +143,12 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	if err != nil {
 		return nil, err
 	}
+	// The rest of the ledger uses this clock, so that all decisions agree.
 	if clock == nil {
 		clock = func() uint64 { return uint64(time.Now().Unix()) }
 	}
 	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPendingWithTimeout(clock, c.ReconstructionTimeout), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), now: clock, pending: map[state.Hash]uint64{}, prepared: map[state.Hash]bool{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
+	// Install the storage hooks that the queue needs.
 	l.queue.SetHistoryProtector(db.ProtectHistory)
 	l.retries, l.sources = make(map[state.Hash]retryState), make(map[state.Hash]retryState)
 	l.elapsed = time.Now
@@ -143,6 +160,8 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 		last = l.waiting[len(l.waiting)-1].Order
 	}
 	l.queue.SetLocalStore(db.SaveLocal, db.DropLocal, last)
+	// Hold a slot for each recovered block that will be eligible before the
+	// new one.
 	l.queue.SetRecoveryGuard(func(parent, id state.Hash, through uint64, admitted func(state.Hash) bool) bool {
 		if db.LocalLimitError() == nil {
 			return false
@@ -154,12 +173,14 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 		}
 		return false
 	})
+	// Finish the activations and local blocks that were pending.
 	if len(l.waiting) == 0 {
 		missing, err := l.recoverPending()
 		l.report("recovery", errors.Join(err, l.recoverHistory(missing)))
 	} else {
 		l.report("recovery", l.Process())
 	}
+	// Do not continue on top of an uncertain write.
 	if err = db.PersistenceError(); err != nil {
 		return nil, err
 	}
@@ -168,11 +189,14 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	return l, nil
 }
 
+// Pause between maintenance steps, and deferrals before taking a turn.
 const (
 	pruneDelay     = 25 * time.Millisecond
 	pruneDeferrals = 3
 )
 
+// background runs the maintenance until the ledger closes. The interval is
+// short only while there is work left.
 func (l *Ledger) background() {
 	defer close(l.done)
 	timer := time.NewTimer(time.Second)
@@ -191,12 +215,14 @@ func (l *Ledger) background() {
 	}
 }
 
+// PruneStats adds the scheduling data of the ledger to the storage counters.
 type PruneStats struct {
 	disk.PruneStats
 	PendingAge    time.Duration
 	Interruptions uint64
 }
 
+// PruneStats returns the progress of pruning.
 func (l *Ledger) PruneStats() PruneStats {
 	if !l.begin() {
 		return PruneStats{}
@@ -222,6 +248,7 @@ func (l *Ledger) maintain() bool {
 		return false
 	default:
 	}
+	// Nothing has changed since the last complete pass.
 	if !l.dirty && l.db.PruneRevision() == l.prunedRevision {
 		if err := l.db.CheckPressure(); err != nil {
 			l.issues["prune"] = err
@@ -237,6 +264,7 @@ func (l *Ledger) maintain() bool {
 		l.pruneSince = time.Now()
 	}
 	l.dirty = true
+	// After several deferrals, wait for the lock instead of giving up.
 	reserved := l.deferrals >= pruneDeferrals
 	if !reserved && l.busy.Load() != 0 {
 		l.deferrals++
@@ -265,6 +293,7 @@ func (l *Ledger) maintain() bool {
 	return more
 }
 
+// MaintenanceError joins the background errors that are still active.
 func (l *Ledger) MaintenanceError() error {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -281,6 +310,7 @@ func (l *Ledger) MaintenanceError() error {
 	return result
 }
 
+// report records or clears the last error of a background operation.
 func (l *Ledger) report(op string, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -309,6 +339,7 @@ func (l *Ledger) begin() bool {
 	}
 }
 
+// end closes an operation accepted by begin.
 func (l *Ledger) end() {
 	l.stopOnPersistenceError()
 	l.busy.Add(-1)
@@ -350,9 +381,13 @@ func (l *Ledger) Close() error {
 	return l.closeErr
 }
 
+// ReconstructionTimeout returns how long a compact block reservation lasts.
 func (l *Ledger) ReconstructionTimeout() time.Duration { return l.queue.ReconstructionTimeout() }
 
+// View returns the active state. It can be used after later changes.
 func (l *Ledger) View() *state.View { l.mu.RLock(); defer l.mu.RUnlock(); return l.active }
+
+// Block returns the frame of a stored block.
 func (l *Ledger) Block(id state.Hash) ([]byte, error) {
 	if !l.begin() {
 		return nil, disk.ErrClosed
@@ -361,6 +396,7 @@ func (l *Ledger) Block(id state.Hash) ([]byte, error) {
 	return l.db.Block(id)
 }
 
+// Record returns the stored entry of a block, even if its body was pruned.
 func (l *Ledger) Record(id state.Hash) (disk.Record, error) {
 	if !l.begin() {
 		return disk.Record{}, disk.ErrClosed
@@ -369,6 +405,7 @@ func (l *Ledger) Record(id state.Hash) (disk.Record, error) {
 	return l.db.Record(id)
 }
 
+// ActiveHash returns the hash of the active block at height.
 func (l *Ledger) ActiveHash(height uint64) (state.Hash, error) {
 	if !l.begin() {
 		return state.Hash{}, disk.ErrClosed
@@ -377,6 +414,7 @@ func (l *Ledger) ActiveHash(height uint64) (state.Hash, error) {
 	return l.db.ActiveHash(height)
 }
 
+// Movements returns the complete available history of an address.
 func (l *Ledger) Movements(a state.Address) ([]disk.Location, error) {
 	if !l.begin() {
 		return nil, disk.ErrClosed
@@ -404,6 +442,7 @@ func (l *Ledger) LatestMovementsPage(a state.Address, after *disk.MovementCursor
 	return l.db.LatestMovementsPage(a, after, limit)
 }
 
+// Transaction returns a confirmed transaction by its identifier.
 func (l *Ledger) Transaction(id state.ID) (transaction.Transaction, error) {
 	if !l.begin() {
 		return nil, disk.ErrClosed
@@ -412,6 +451,7 @@ func (l *Ledger) Transaction(id state.ID) (transaction.Transaction, error) {
 	return l.db.Transaction(id)
 }
 
+// Add validates a transaction and admits it to the local pool.
 func (l *Ledger) Add(tx transaction.Transaction) validation.Result {
 	if !l.begin() {
 		return validation.Result{Err: disk.ErrClosed}
@@ -435,6 +475,7 @@ func (l *Ledger) withPool(fn func(*state.View) error) error {
 	return err
 }
 
+// Transactions returns the content of the pool in priority order.
 func (l *Ledger) Transactions() ([]transaction.Transaction, error) {
 	if !l.begin() {
 		return nil, disk.ErrClosed
@@ -448,6 +489,7 @@ func (l *Ledger) Transactions() ([]transaction.Transaction, error) {
 	return items, err
 }
 
+// Build creates a mining job on top of the active tip.
 func (l *Ledger) Build(pk identity.PublicKey, reward identity.Address, stakes []*transaction.StakeDeposit) (*mining.Job, error) {
 	if !l.begin() {
 		return nil, disk.ErrClosed
@@ -465,6 +507,7 @@ func (l *Ledger) Build(pk identity.PublicKey, reward identity.Address, stakes []
 	return job, nil
 }
 
+// Refresh reports whether the job must be replaced by a new one.
 func (l *Ledger) Refresh(j *mining.Job) bool {
 	if !l.begin() {
 		return true
@@ -475,6 +518,7 @@ func (l *Ledger) Refresh(j *mining.Job) bool {
 	return j == nil || j.Refresh(l.active, l.pool, l.now(), l.cfg.MiningRefresh)
 }
 
+// ErrStaleMiningJob reports a job that expired or was built on another tip.
 var ErrStaleMiningJob = errors.New("stale mining job")
 
 // CompleteFresh uses the ledger clock and the active parent to reject expired
@@ -484,10 +528,13 @@ func (l *Ledger) CompleteFresh(job *mining.Job, nonce mining.Nonce, signer block
 	return l.complete(job, nonce, signer, true)
 }
 
+// Complete seals and submits a solution without checking whether the job
+// expired.
 func (l *Ledger) Complete(job *mining.Job, nonce mining.Nonce, signer block.Signer) ([]byte, validation.Result) {
 	return l.complete(job, nonce, signer, false)
 }
 
+// complete seals the block, submits it as local work and returns its frame.
 func (l *Ledger) complete(job *mining.Job, nonce mining.Nonce, signer block.Signer, fresh bool) ([]byte, validation.Result) {
 	if !l.begin() {
 		return nil, validation.Result{Err: disk.ErrClosed}
@@ -514,6 +561,7 @@ func (l *Ledger) complete(job *mining.Job, nonce mining.Nonce, signer block.Sign
 	return raw, r
 }
 
+// StorageUsage measures the disk space used by the ledger.
 func (l *Ledger) StorageUsage() (disk.Usage, error) {
 	if !l.begin() {
 		return disk.Usage{}, disk.ErrClosed

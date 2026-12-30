@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Experimental rules across restarts and in the mempool.
+
 package ledger
 
 import (

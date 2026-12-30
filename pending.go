@@ -12,6 +12,8 @@ import (
 	"galben.org/node/internal/validation"
 )
 
+// Reserve keeps the arrival order of an announced block while its body is
+// downloaded.
 func (l *Ledger) Reserve(h block.Header, id state.Hash) bool {
 	if !l.begin() {
 		return false
@@ -19,6 +21,8 @@ func (l *Ledger) Reserve(h block.Header, id state.Hash) bool {
 	defer l.end()
 	return l.queue.Reserve(h, id)
 }
+
+// Cancel releases the reservation of a block that could not be reconstructed.
 func (l *Ledger) Cancel(h block.Header, id state.Hash) { l.queue.Cancel(h, id) }
 
 // Submit queues a candidate. Process is also called by the host on clock
@@ -53,6 +57,7 @@ func (l *Ledger) submit(raw []byte, expected *state.View) validation.Result {
 		return r
 	}
 
+	// The parent is not available. Keep the frame until it arrives.
 	if parent == nil {
 		if errors.Is(r.Err, state.ErrContext) || errors.Is(r.Err, ErrDeferred) {
 			deferred := l.queue.DeferContext(l.initial.Config(), raw)
@@ -71,6 +76,7 @@ func (l *Ledger) submit(raw []byte, expected *state.View) validation.Result {
 		return r
 	}
 	l.schedule(parent.Tip())
+	// The block can activate now, so do not wait for the next Process.
 	if r.Status == validation.Valid {
 		// An earlier durable sibling may have lost its queue acknowledgement.
 		// Reconcile before the immediate path selects an eligible candidate.
@@ -109,6 +115,8 @@ func (l *Ledger) accepted(id state.Hash, err error) bool {
 	return errors.As(err, &failed) && failed.id != id
 }
 
+// enqueue finds or rebuilds the parent and submits the frame to the queue. It
+// returns the parent only if the block was accepted.
 func (l *Ledger) enqueue(raw []byte) (*state.View, validation.Result) {
 	base := l.View()
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
@@ -119,6 +127,7 @@ func (l *Ledger) enqueue(raw []byte) (*state.View, validation.Result) {
 		return nil, validation.Result{Err: err}
 	}
 	id := state.Hash(raw[:block.HashSize])
+	// The block is already active.
 	if rec, e := l.db.Record(id); e == nil && rec.Body.Length != 0 {
 		active, err := l.db.ActiveHash(rec.Header.Height)
 		if err == nil && active == id {
@@ -156,12 +165,15 @@ func (l *Ledger) invalidFrame(raw []byte, err error) error {
 	return invalidBlock(frame, cfg, err)
 }
 
+// retryState holds the delay after a failure. It doubles from one second to
+// one minute.
 type retryState struct {
 	next  time.Time
 	delay time.Duration
 	err   error
 }
 
+// after returns the state that follows one more failure.
 func (r retryState) after(now time.Time, err error) retryState {
 	delay := min(time.Minute, max(time.Second, 2*r.delay))
 	return retryState{now.Add(delay), delay, err}
@@ -311,6 +323,8 @@ func (l *Ledger) restoreLocals(changedOnly bool) error {
 	return result
 }
 
+// restoreLocal returns one stored block to the queue. The result reports
+// whether the record needs no further attempts.
 func (l *Ledger) restoreLocal(c disk.LocalCandidate) (bool, error) {
 	raw, err := l.db.LocalFrame(c.ID)
 	if errors.Is(err, disk.ErrMissing) {
@@ -345,6 +359,9 @@ func (l *Ledger) restoreLocal(c disk.LocalCandidate) (bool, error) {
 	}
 }
 
+// Process advances everything that depends on time: expired reservations,
+// activations, retries, missing history and detached transactions. The host
+// calls it periodically.
 func (l *Ledger) Process() error {
 	if !l.begin() {
 		return disk.ErrClosed
@@ -354,6 +371,7 @@ func (l *Ledger) Process() error {
 	l.queue.Sweep()
 	l.mu.RUnlock()
 	l.mu.Lock()
+	// Forget the sources that nobody has requested for a while.
 	for id, retry := range l.sources {
 		if l.elapsed().Sub(retry.next) > time.Minute {
 			delete(l.sources, id)
@@ -376,6 +394,7 @@ func (l *Ledger) Process() error {
 			gaps[id] = gap
 		}
 	}
+	// Process first the families that do not need to wait for a download.
 	sort.SliceStable(ids, func(i, j int) bool {
 		_, first := gaps[ids[i]]
 		_, second := gaps[ids[j]]
@@ -383,6 +402,7 @@ func (l *Ledger) Process() error {
 	})
 	var err error
 	for _, id := range ids {
+		// Drop the families that have no work left.
 		l.mu.Lock()
 		if l.queue.Retire(id) {
 			l.forget(id)
@@ -435,17 +455,22 @@ func (l *Ledger) Process() error {
 	return errors.Join(recovery, err)
 }
 
+// process activates the eligible blocks of one parent. Each block is stored
+// with its intent before it becomes visible.
 func (l *Ledger) process(id state.Hash) error {
 	base := l.View()
 	parent, fork, err := l.parentView(base, id, true)
 	if err != nil {
 		return err
 	}
+	// The parent has been rebuilt, so waitingTime can skip this work next
+	// time.
 	l.mu.Lock()
 	if l.pending[id] != 0 {
 		l.prepared[id] = true
 	}
 	l.mu.Unlock()
+	// Check again the frames that were ahead of the clock.
 	var promotion error
 	for _, retry := range l.queue.RetryFuture(parent) {
 		if retry.Status == validation.ResourceLimit || retry.Status == validation.MissingContext {
@@ -475,10 +500,13 @@ func (l *Ledger) process(id state.Hash) error {
 			l.queue.Discard(hash)
 			return &blockError{hash, err}
 		}
+		// Save first. If the process stops here, the intent completes the
+		// activation.
 		if err = l.db.Save(&b, parent, r.View()); err != nil {
 			l.queue.Release(b.Hash)
 			return &blockError{b.Hash, err}
 		}
+		// The stored intent protects the history from now on.
 		l.queue.Saved(b.Hash)
 		l.mu.Lock()
 		l.dirty = true
@@ -488,6 +516,8 @@ func (l *Ledger) process(id state.Hash) error {
 			l.queue.Release(b.Hash)
 			return &blockError{b.Hash, err}
 		}
+		// Confirm removes the block from the queue only after it has been
+		// published.
 		l.queue.Confirm(b.Hash)
 		if l.View() == r.View() {
 			base = r.View()
@@ -525,6 +555,8 @@ func (l *Ledger) forget(id state.Hash) {
 	}
 }
 
+// order returns the parents with queued work in arrival order. The caller
+// holds mu.
 func (l *Ledger) order() []state.Hash {
 	ids := make([]state.Hash, 0, len(l.pending))
 	for id := range l.pending {
@@ -534,6 +566,7 @@ func (l *Ledger) order() []state.Hash {
 	return ids
 }
 
+// schedule registers a parent so that Process visits it.
 func (l *Ledger) schedule(id state.Hash) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

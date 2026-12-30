@@ -1,3 +1,6 @@
+// Main behavior of the ledger: mining, reorganizations, recovery and
+// concurrency.
+
 package ledger
 
 import (

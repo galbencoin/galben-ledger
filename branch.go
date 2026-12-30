@@ -29,10 +29,12 @@ type DependencyError struct {
 	Err error
 }
 
+// unavailable builds the error for a body that no source has supplied yet.
 func unavailable(id state.Hash, err error) *DependencyError {
 	return &DependencyError{id, fmt.Errorf("%w: %w: %x: %w", state.ErrContext, ErrHistoryPending, id, err)}
 }
 
+// Error and Unwrap implement the error interfaces.
 func (e *DependencyError) Error() string { return e.Err.Error() }
 func (e *DependencyError) Unwrap() error { return e.Err }
 
@@ -46,9 +48,11 @@ type InvalidBlockError struct {
 	Err       error
 }
 
+// Error and Unwrap implement the error interfaces.
 func (e *InvalidBlockError) Error() string { return e.Err.Error() }
 func (e *InvalidBlockError) Unwrap() error { return e.Err }
 
+// invalidBlock classifies the failure of a decoded frame.
 func invalidBlock(frame *disk.Frame, cfg protocol.NetworkConfig, err error) *InvalidBlockError {
 	return &InvalidBlockError{frame.Hash(), frame.Verify(cfg.ChainID, block.RulesFor(cfg)) == nil, err}
 }
@@ -82,6 +86,8 @@ func (l *Ledger) SetHistoryFetcher(fetch func(state.Hash, uint64, bool) ([]byte,
 	l.wakeHistory()
 }
 
+// body returns a frame from storage or from the external source, together
+// with a function that releases its transport permit.
 func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 	release := func() {}
 	raw, err := l.db.Block(id)
@@ -89,6 +95,8 @@ func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 	fetch, history, resolved := l.fetchFrame, l.fetchHistory, l.historyResolved
 	l.mu.RUnlock()
 	// A damaged body needs the same external source as a pruned one.
+	// Prefer the history callback, then the frame callback, and finally the
+	// one given to Open.
 	if errors.Is(err, disk.ErrMissing) || errors.Is(err, disk.ErrDamaged) {
 		resolved = nil
 		local := err
@@ -119,6 +127,7 @@ func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// Reject a frame of another block before decoding it.
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize || state.Hash(raw[:block.HashSize]) != id {
 		release()
 		return nil, nil, block.ErrHash
@@ -129,6 +138,8 @@ func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 	return raw, release, nil
 }
 
+// replay validates one block of a branch again and returns the next state.
+// With save, it also restores the body and undo data in storage.
 func (l *Ledger) replay(parent *state.View, id state.Hash, save bool) (*state.View, error) {
 	l.replays.Add(1)
 	raw, release, err := l.body(id)
@@ -159,6 +170,8 @@ func (l *Ledger) replay(parent *state.View, id state.Hash, save bool) (*state.Vi
 	return r.View(), nil
 }
 
+// ancestor returns the state of the active chain at an earlier height. It
+// applies undo data, or replays from genesis if any is missing.
 func (l *Ledger) ancestor(base *state.View, height uint64) (*state.View, error) {
 	if height == 0 {
 		return l.initial, nil
@@ -194,6 +207,7 @@ func (l *Ledger) ancestor(base *state.View, height uint64) (*state.View, error) 
 	if v.Height() == height {
 		return v, nil
 	}
+	// Start from genesis, which is always available.
 	v = l.initial
 	for v.Height() < height {
 		id, e := viewHash(base, v.Height()+1)
@@ -208,6 +222,7 @@ func (l *Ledger) ancestor(base *state.View, height uint64) (*state.View, error) 
 	return v, nil
 }
 
+// viewHash returns the hash of the block at height in a branch.
 func viewHash(base *state.View, height uint64) (state.Hash, error) {
 	h, ok := base.Header(height)
 	if !ok || h.Height != height {
@@ -262,6 +277,8 @@ func (l *Ledger) resolve(base *state.View, id state.Hash, save bool) (*state.Vie
 	if id == base.Tip() {
 		return base, base.Height(), nil
 	}
+	// Walk back to the first block shared with the active chain, collecting
+	// the blocks to replay.
 	var path []state.Hash
 	for {
 		r, err := l.db.Record(id)
@@ -322,6 +339,7 @@ func (l *Ledger) missing(base *state.View, id state.Hash) (gap state.Hash, found
 		}
 		id = r.Header.PreviousBlockHash
 	}
+	// Check that the active chain can go back to the common ancestor.
 	for h := base.Height(); fork != 0 && h > fork; h-- {
 		if _, r := l.activeRecord(base, h); len(r.Undo) != 0 {
 			continue
@@ -337,6 +355,7 @@ func (l *Ledger) missing(base *state.View, id state.Hash) (gap state.Hash, found
 	return gap, found
 }
 
+// activeRecord returns the stored entry of a block of the given branch.
 func (l *Ledger) activeRecord(base *state.View, height uint64) (state.Hash, disk.Record) {
 	id, err := viewHash(base, height)
 	if err != nil {
@@ -346,6 +365,7 @@ func (l *Ledger) activeRecord(base *state.View, height uint64) (state.Hash, disk
 	return id, r
 }
 
+// activeRank describes the active tip for the comparison of branches.
 func activeRank(v *state.View) (chain.Rank, error) {
 	h, ok := v.Header(v.Height())
 	if !ok || h.Height != v.Height() {
@@ -354,6 +374,7 @@ func activeRank(v *state.View) (chain.Rank, error) {
 	return chain.Rank{Work: v.Work(), Height: h.Height, Parent: h.PreviousBlockHash, Active: true}, nil
 }
 
+// publish makes a state active, restoring missing bodies first if necessary.
 func (l *Ledger) publish(base, v *state.View, fork uint64) error {
 	retry, err := l.commit(base, v, fork)
 	if errors.Is(err, errGap) {
@@ -368,16 +389,21 @@ func (l *Ledger) publish(base, v *state.View, fork uint64) error {
 	return err
 }
 
+// commit publishes a state with the regular storage activation.
 func (l *Ledger) commit(base, v *state.View, fork uint64) (bool, error) {
 	return l.commitWith(base, v, fork, l.db.Activate)
 }
 
+// commitWith is the only place that changes the active tip. It repeats every
+// condition under the lock, because the state may have changed since
+// validation.
 func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(state.Hash, *state.View) error) (bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := l.issues["activation"]; err != nil {
 		return false, err
 	}
+	// Another block was published in the meantime.
 	if base != l.active {
 		return false, state.ErrParent
 	}
@@ -401,9 +427,11 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 		return false, err
 	}
 	candidate := chain.Rank{Work: v.Work(), Height: h.Height, Parent: h.PreviousBlockHash}
+	// The candidate no longer wins, so its intent is not needed.
 	if !chain.Better(candidate, current) {
 		return false, l.db.Resolve(v.Tip())
 	}
+	// Archive nodes must not lose any body of the active chain.
 	if l.cfg.PruneGiB == 0 {
 		ancestor, err := viewHash(v, fork)
 		if err != nil {
@@ -413,6 +441,7 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 			return false, errGap
 		}
 	}
+	// The change becomes durable here, before it is visible to anyone.
 	if err := activate(old.Tip(), v); err != nil {
 		if errors.Is(err, disk.ErrUncertain) {
 			l.issues["activation"] = err
@@ -425,6 +454,8 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 	l.resolved = resolution{}
 	l.dirty = true
 	now := l.now()
+	// Move the pool to the new tip and queue the transactions of the old
+	// branch.
 	l.pool.Rebase(v, nil, now)
 	if fork < old.Height() {
 		branch := new(detachedBranch)
@@ -465,6 +496,7 @@ type ReinsertionStats struct {
 	ReadErrors, Unavailable, DroppedBlocks uint64
 }
 
+// ReinsertionStats returns the counters of detached blocks and transactions.
 func (l *Ledger) ReinsertionStats() ReinsertionStats {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -473,6 +505,8 @@ func (l *Ledger) ReinsertionStats() ReinsertionStats {
 	return stats
 }
 
+// detachedBlock is an abandoned block whose transactions may return to the
+// pool.
 type detachedBlock struct {
 	id      state.Hash
 	height  uint64
@@ -487,6 +521,8 @@ type detachedBranch struct {
 	blocks  int
 }
 
+// done marks one block as finished and releases the branch after the last
+// one.
 func (b *detachedBranch) done() {
 	if b == nil {
 		return
@@ -497,10 +533,14 @@ func (b *detachedBranch) done() {
 	}
 }
 
+// expiredHeight reports whether all the transactions of a block at height h
+// have expired. No transaction can be valid for longer than the window.
 func expiredHeight(v *state.View, h uint64) bool {
 	return h < v.Height() && v.Height()-h >= transaction.MaxTransactionValidityBlocks
 }
 
+// retryDetached processes the queue of detached blocks. Only one goroutine
+// runs it at a time. With remote, it can request missing bodies.
 func (l *Ledger) retryDetached(remote bool) {
 	if !l.retrying.CompareAndSwap(false, true) {
 		return
@@ -548,6 +588,7 @@ func (l *Ledger) retryDetached(remote bool) {
 	}
 	var dropped []detachedBlock
 	l.mu.Lock()
+	// Blocks detached during this call go after the retries.
 	l.detached = append(retry, l.detached...)
 	if n := transaction.MaxTransactionValidityBlocks; len(l.detached) > n {
 		l.detached, dropped = l.detached[:n:n], l.detached[n:]
@@ -565,6 +606,7 @@ func (l *Ledger) retryDetached(remote bool) {
 	}
 }
 
+// reinsertBlock returns the transactions of a block to the pool.
 func (l *Ledger) reinsertBlock(v *state.View, id state.Hash, remote bool) error {
 	var raw []byte
 	var err error
@@ -593,6 +635,8 @@ func (l *Ledger) reinsertBlock(v *state.View, id state.Hash, remote bool) error 
 	if err = b.VerifyWithRules(v.Config().ChainID, block.RulesFor(v.Config())); err != nil {
 		return err
 	}
+	// Skip the subsidy and the fee payment. Stake deposits are only valid for
+	// the abandoned parent.
 	for _, tx := range b.Body[2:] {
 		if tx.TypeCode() == transaction.TypeStakeDeposit {
 			continue
@@ -602,6 +646,7 @@ func (l *Ledger) reinsertBlock(v *state.View, id state.Hash, remote bool) error 
 			l.mu.RUnlock()
 			return err
 		}
+		// The tip changed, so the caller must start again with the new one.
 		if l.active != v {
 			l.mu.RUnlock()
 			return state.ErrParent
@@ -692,6 +737,8 @@ func (l *Ledger) Adopt(frames [][]byte) error {
 	return c.Adopt(frames)
 }
 
+// Adopt validates and stores consecutive frames, and then tries to activate
+// the last one. Later calls continue from the same cursor.
 func (c *Branch) Adopt(frames [][]byte) error {
 	return c.adopt(len(frames), func(i int) (*disk.Frame, error) {
 		return disk.DecodeFrameWithRules(frames[i], block.RulesFor(c.l.initial.Config()))
@@ -709,6 +756,7 @@ func (c *Branch) AdoptFrame(frame *disk.Frame) error {
 	})
 }
 
+// adopt is the common path for encoded and decoded frames.
 func (c *Branch) adopt(count int, get func(int) (*disk.Frame, error)) error {
 	l := c.l
 	if !l.begin() {
@@ -728,6 +776,7 @@ func (c *Branch) adopt(count int, get func(int) (*disk.Frame, error)) error {
 		}
 		if i == 0 {
 			h := frame.Header()
+			// Continue from the state left by the previous call.
 			if c.base == base && c.view != nil && c.view.Tip() == h.PreviousBlockHash {
 				v, fork = c.view, c.fork
 			} else {
@@ -758,6 +807,7 @@ func (c *Branch) adopt(count int, get func(int) (*disk.Frame, error)) error {
 		if err := l.db.Repair(frame); err != nil {
 			return err
 		}
+		// Only the last frame of the group receives an activation intent.
 		if err := l.db.StageFrame(frame, v, r.View(), i == count-1); err != nil {
 			return err
 		}
@@ -777,6 +827,7 @@ func (c *Branch) adopt(count int, get func(int) (*disk.Frame, error)) error {
 		l.mu.Unlock()
 		v = r.View()
 	}
+	// Publishing also succeeds if the branch does not win yet.
 	if err := l.publish(base, v, fork); err != nil {
 		return err
 	}
@@ -801,6 +852,8 @@ func (l *Ledger) Compare(id state.Hash) error {
 	return err
 }
 
+// CompareTip activates a stored block if its branch wins, and returns the
+// comparison. It can request missing bodies.
 func (l *Ledger) CompareTip(id state.Hash) (Comparison, error) {
 	if !l.begin() {
 		return Comparison{}, disk.ErrClosed
@@ -809,6 +862,8 @@ func (l *Ledger) CompareTip(id state.Hash) (Comparison, error) {
 	return l.compareTip(id, true)
 }
 
+// compareTip is CompareTip for internal callers. Without remote, it fails
+// with ErrHistoryPending instead of requesting a body.
 func (l *Ledger) compareTip(id state.Hash, remote bool) (Comparison, error) {
 	base := l.View()
 	rec, err := l.db.Record(id)
@@ -822,6 +877,7 @@ func (l *Ledger) compareTip(id state.Hash, remote bool) (Comparison, error) {
 	candidate := chain.Rank{Work: rec.AccumulatedWork(), Height: rec.Header.Height}
 	c := Comparison{Height: rec.Header.Height, Known: true, Better: chain.Better(candidate, current)}
 	if !c.Better {
+		// The block loses, so remove its intent.
 		return c, l.db.Resolve(id)
 	}
 	if _, gap := l.missing(base, id); gap && !remote {
@@ -902,6 +958,7 @@ func (l *Ledger) repairBody(id state.Hash) error {
 	return l.db.Repair(frame)
 }
 
+// recoverHistory completes the intents that need bodies from a source.
 func (l *Ledger) recoverHistory(ids []state.Hash) error {
 	var result error
 	for _, id := range ids {

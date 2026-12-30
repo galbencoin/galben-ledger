@@ -17,6 +17,7 @@ type ChainSnapshot struct {
 	Mempool MempoolStats
 }
 
+// ChainSnapshot returns the active tip and the state of the pool.
 func (l *Ledger) ChainSnapshot() ChainSnapshot {
 	l.mu.RLock()
 	defer l.mu.RUnlock()

@@ -1,3 +1,5 @@
+// Classification of blocks that break the consensus rules.
+
 package ledger
 
 import (

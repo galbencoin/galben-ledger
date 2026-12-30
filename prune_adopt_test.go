@@ -1,3 +1,5 @@
+// Adoption of branches while maintenance removes old bodies.
+
 package ledger
 
 import (

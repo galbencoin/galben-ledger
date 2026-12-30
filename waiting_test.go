@@ -1,3 +1,5 @@
+// Blocks and branches that wait for their activation time.
+
 package ledger
 
 import (

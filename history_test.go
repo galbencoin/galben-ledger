@@ -1,3 +1,5 @@
+// Pruned history, restarts and recovery of local blocks.
+
 package ledger
 
 import (
