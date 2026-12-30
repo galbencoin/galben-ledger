@@ -32,7 +32,7 @@ A background task prunes storage. The owner must call `Process` periodically, be
 
 - `Transaction` requires the transaction index, and address history requires the address index.
 - `Add` only admits a transaction to the local pool. The host is responsible for relaying it.
-- `CompleteFresh` rejects outdated jobs with `ErrStaleMiningJob`. `Complete` does not apply the refresh check.
+- `CompleteFresh` rejects expired jobs and jobs for another tip with `ErrStaleMiningJob`. A mempool change alone does not make a job stale. `Complete` does not apply this check.
 
 ## Recovering local blocks
 

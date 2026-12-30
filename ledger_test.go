@@ -130,9 +130,6 @@ func TestCompleteFresh(t *testing.T) {
 	if !l.Refresh(first) {
 		t.Fatal("mempool refresh")
 	}
-	if raw, r := l.CompleteFresh(first, solve(first.Challenge(), true), f.key); raw != nil || !errors.Is(r.Err, ErrStaleMiningJob) {
-		t.Fatal("stale mempool candidate", r)
-	}
 	next := must(l.Build(f.key.PublicKey(), pay, nil))
 	f.now += block.MinimumBlockInterval
 	if raw, r := l.CompleteFresh(next, solve(next.Challenge(), true), f.key); raw != nil || !errors.Is(r.Err, ErrStaleMiningJob) {
@@ -146,6 +143,31 @@ func TestCompleteFresh(t *testing.T) {
 	check(t, l.Process())
 	if raw, r := l.CompleteFresh(current, solve(current.Challenge(), true), f.key); raw != nil || !errors.Is(r.Err, ErrStaleMiningJob) {
 		t.Fatal("old parent", r)
+	}
+}
+
+// A newer mempool renews the template. A solution already found stays valid.
+func TestCompleteAfterMempoolChange(t *testing.T) {
+	f := setup(t)
+	l := f.open(t, nil)
+	l.cfg.MiningRefresh = 2 * time.Second
+	pay := identity.DeriveAddress(f.key.PublicKey())
+	job := must(l.Build(f.key.PublicKey(), pay, nil))
+	if l.Add(f.withdraw(pay)).Status != validation.Valid {
+		t.Fatal("withdrawal")
+	}
+	f.now = 2
+	if !l.Refresh(job) {
+		t.Fatal("mempool refresh")
+	}
+	raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), f.key)
+	if len(raw) == 0 || r.Status != validation.PendingActivation {
+		t.Fatal("valid solution discarded", r)
+	}
+	f.now = block.MinimumBlockInterval
+	check(t, l.Process())
+	if l.View().Tip() != state.Hash(raw[:64]) || len(must(l.Transactions())) != 1 {
+		t.Fatal("block not activated or payment lost")
 	}
 }
 

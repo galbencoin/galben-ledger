@@ -477,6 +477,7 @@ var ErrStaleMiningJob = errors.New("stale mining job")
 
 // CompleteFresh uses the ledger clock and the active parent to reject expired
 // or superseded requests before sealing. Submission still checks the parent.
+// A newer mempool does not invalidate a solution.
 func (l *Ledger) CompleteFresh(job *mining.Job, nonce mining.Nonce, signer block.Signer) ([]byte, validation.Result) {
 	return l.complete(job, nonce, signer, true)
 }
@@ -495,7 +496,7 @@ func (l *Ledger) complete(job *mining.Job, nonce mining.Nonce, signer block.Sign
 	}
 	l.mu.RLock()
 	parent, now := l.active, l.now()
-	stale := fresh && job.Refresh(parent, l.pool, now, l.cfg.MiningRefresh)
+	stale := fresh && job.Expired(parent, now)
 	l.mu.RUnlock()
 	if stale {
 		return nil, validation.Result{Err: ErrStaleMiningJob}
