@@ -7,6 +7,7 @@ import (
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/chain"
 	"galben.org/node/internal/mempool"
+	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/storage/disk"
 	"galben.org/node/internal/transaction"
@@ -34,6 +35,23 @@ func unavailable(id state.Hash, err error) *DependencyError {
 
 func (e *DependencyError) Error() string { return e.Err.Error() }
 func (e *DependencyError) Unwrap() error { return e.Err }
+
+// InvalidBlockError reports a block that breaks the consensus rules on top of
+// a validated parent. No local or temporary condition produces it. Committed
+// is false when the signature or the body does not match the header. Another
+// source can then still supply a valid copy.
+type InvalidBlockError struct {
+	ID        state.Hash
+	Committed bool
+	Err       error
+}
+
+func (e *InvalidBlockError) Error() string { return e.Err.Error() }
+func (e *InvalidBlockError) Unwrap() error { return e.Err }
+
+func invalidBlock(frame *disk.Frame, cfg protocol.NetworkConfig, err error) *InvalidBlockError {
+	return &InvalidBlockError{frame.Hash(), frame.Verify(cfg.ChainID, block.RulesFor(cfg)) == nil, err}
+}
 
 // SetFetcher transfers ownership of a transport permit with each frame.
 // Providers without cancellation must bound their own I/O and release time.
@@ -695,6 +713,9 @@ func (c *Branch) adopt(count int, get func(int) (*disk.Frame, error)) error {
 		}
 		r := frame.Validate(l.validator, v, l.now())
 		if r.Err != nil {
+			if r.Status == validation.Invalid {
+				return invalidBlock(frame, v.Config(), r.Err)
+			}
 			return r.Err
 		}
 		if r.Status != validation.Valid {

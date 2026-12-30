@@ -50,6 +50,8 @@ A body that fails its checksum is requested in the same way and replaced in stor
 
 `Branch` returns a cursor for adopting a branch in several calls. The cursor protects its blocks from pruning until the branch activates. Call its `Close` method when the cursor is no longer needed.
 
+A cursor returns `InvalidBlockError` when a block breaks the consensus rules on top of a validated parent. Clock conditions, missing history and storage failures return other errors. If `Committed` is false, the signature or the body does not match the header and another source can still supply a valid copy.
+
 ## Failures
 
 If the result of a durable write is uncertain, the ledger stops accepting operations. Close it and open it again to recover. `MaintenanceError` reports this condition and any other background error.
