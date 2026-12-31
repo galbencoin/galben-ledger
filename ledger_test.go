@@ -100,7 +100,9 @@ func setup(t testing.TB) *fixture {
 	g := must(genesis.CreateGenesisBlock(id, 0, sk))
 	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: id, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	net.Consensus.BaseDifficulty = 2
-	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true"}))
+	s, _ := config.Defaults()
+	s.DataDir, s.MinFreeDiskGiB, s.DBCacheMiB, s.TxIndex, s.AddressIndex = t.TempDir(), 0, 4, true, true
+	c := must(s.Resolve())
 	ctx := g.Header.Context(id)
 	return &fixture{sk, net, must(g.MarshalBinary()), must(ctx.Hash(g.Body[0])), 0, c}
 }
