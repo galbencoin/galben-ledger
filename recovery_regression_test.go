@@ -27,7 +27,7 @@ func TestRemoteBeforeLocalActivation(t *testing.T) {
 			for range 2 {
 				key := must(identity.GenerateKey())
 				job := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
-				raw, r := l.Complete(job, solve(job.Challenge(), true), key)
+				raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), key)
 				if r.Status != validation.PendingActivation {
 					t.Fatal(r)
 				}

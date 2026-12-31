@@ -63,11 +63,8 @@ type Ledger struct {
 	closeOnce          sync.Once
 	closeErr           error
 	dirty              bool
-	pruneSince         time.Time
 	prunedRevision     uint64
-	interruptions      uint64
 	deferrals          int
-	fetchFrame         func(state.Hash) ([]byte, func(), error)
 	fetchHistory       func(state.Hash, uint64, bool) ([]byte, func(), error)
 	historyResolved    func(state.Hash)
 	historyRevision    uint64
@@ -80,14 +77,9 @@ type Ledger struct {
 	reinsertion        ReinsertionStats
 }
 
-// Open opens the ledger without a logger. A nil clock selects the system
-// time.
-func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, clock func() uint64) (*Ledger, error) {
-	return OpenWithLogger(c, net, raw, fetch, clock, nil)
-}
-
 // OpenWithLogger opens the storage, restores or initializes the state, and
-// recovers the work that was unfinished when the node stopped.
+// recovers the work that was unfinished when the node stopped. A nil clock
+// selects the system time.
 func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, clock func() uint64, logger *slog.Logger) (*Ledger, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -215,28 +207,6 @@ func (l *Ledger) background() {
 	}
 }
 
-// PruneStats adds the scheduling data of the ledger to the storage counters.
-type PruneStats struct {
-	disk.PruneStats
-	PendingAge    time.Duration
-	Interruptions uint64
-}
-
-// PruneStats returns the progress of pruning.
-func (l *Ledger) PruneStats() PruneStats {
-	if !l.begin() {
-		return PruneStats{}
-	}
-	defer l.end()
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	stats := PruneStats{PruneStats: l.db.PruneStats(), Interruptions: l.interruptions}
-	if !l.pruneSince.IsZero() {
-		stats.PendingAge = time.Since(l.pruneSince)
-	}
-	return stats
-}
-
 // Each call releases both locks before scheduling the next unit. After
 // repeated deferrals, queue one writer even under continuous foreground use.
 func (l *Ledger) maintain() bool {
@@ -260,21 +230,16 @@ func (l *Ledger) maintain() bool {
 		}
 	}
 	revision := l.db.PruneRevision()
-	if l.pruneSince.IsZero() {
-		l.pruneSince = time.Now()
-	}
 	l.dirty = true
 	// After several deferrals, wait for the lock instead of giving up.
 	reserved := l.deferrals >= pruneDeferrals
 	if !reserved && l.busy.Load() != 0 {
 		l.deferrals++
-		l.interruptions++
 		return true
 	}
 	more, err := l.db.PruneStep(reserved)
 	if errors.Is(err, disk.ErrBusy) {
 		l.deferrals++
-		l.interruptions++
 		return true
 	}
 	l.deferrals = 0
@@ -286,9 +251,6 @@ func (l *Ledger) maintain() bool {
 	l.dirty = more
 	if !more {
 		l.prunedRevision = revision
-		if l.db.PruneStats().Blocked == "" {
-			l.pruneSince = time.Time{}
-		}
 	}
 	return more
 }
@@ -414,15 +376,6 @@ func (l *Ledger) ActiveHash(height uint64) (state.Hash, error) {
 	return l.db.ActiveHash(height)
 }
 
-// Movements returns the complete available history of an address.
-func (l *Ledger) Movements(a state.Address) ([]disk.Location, error) {
-	if !l.begin() {
-		return nil, disk.ErrClosed
-	}
-	defer l.end()
-	return l.db.Movements(a)
-}
-
 // MovementsPage returns retained active movements in ascending height and
 // offset order. Use nil initially and restart on disk.ErrCursorExpired.
 func (l *Ledger) MovementsPage(a state.Address, after *disk.MovementCursor, limit int) ([]disk.Location, *disk.MovementCursor, error) {
@@ -431,15 +384,6 @@ func (l *Ledger) MovementsPage(a state.Address, after *disk.MovementCursor, limi
 	}
 	defer l.end()
 	return l.db.MovementsPage(a, after, limit)
-}
-
-// LatestMovementsPage reads the same retained history newest first.
-func (l *Ledger) LatestMovementsPage(a state.Address, after *disk.MovementCursor, limit int) ([]disk.Location, *disk.MovementCursor, error) {
-	if !l.begin() {
-		return nil, nil, disk.ErrClosed
-	}
-	defer l.end()
-	return l.db.LatestMovementsPage(a, after, limit)
 }
 
 // Transaction returns a confirmed transaction by its identifier.
@@ -521,21 +465,11 @@ func (l *Ledger) Refresh(j *mining.Job) bool {
 // ErrStaleMiningJob reports a job that expired or was built on another tip.
 var ErrStaleMiningJob = errors.New("stale mining job")
 
-// CompleteFresh uses the ledger clock and the active parent to reject expired
-// or superseded requests before sealing. Submission still checks the parent.
-// A newer mempool does not invalidate a solution.
+// CompleteFresh seals the block, submits it as local work and returns its
+// frame. It uses the ledger clock and the active parent to reject expired or
+// superseded requests before sealing. Submission still checks the parent. A
+// newer mempool does not invalidate a solution.
 func (l *Ledger) CompleteFresh(job *mining.Job, nonce mining.Nonce, signer block.Signer) ([]byte, validation.Result) {
-	return l.complete(job, nonce, signer, true)
-}
-
-// Complete seals and submits a solution without checking whether the job
-// expired.
-func (l *Ledger) Complete(job *mining.Job, nonce mining.Nonce, signer block.Signer) ([]byte, validation.Result) {
-	return l.complete(job, nonce, signer, false)
-}
-
-// complete seals the block, submits it as local work and returns its frame.
-func (l *Ledger) complete(job *mining.Job, nonce mining.Nonce, signer block.Signer, fresh bool) ([]byte, validation.Result) {
 	if !l.begin() {
 		return nil, validation.Result{Err: disk.ErrClosed}
 	}
@@ -545,7 +479,7 @@ func (l *Ledger) complete(job *mining.Job, nonce mining.Nonce, signer block.Sign
 	}
 	l.mu.RLock()
 	parent, now := l.active, l.now()
-	stale := fresh && job.Expired(parent, now)
+	stale := job.Expired(parent, now)
 	l.mu.RUnlock()
 	if stale {
 		return nil, validation.Result{Err: ErrStaleMiningJob}
@@ -559,13 +493,4 @@ func (l *Ledger) complete(job *mining.Job, nonce mining.Nonce, signer block.Sign
 		return nil, r
 	}
 	return raw, r
-}
-
-// StorageUsage measures the disk space used by the ledger.
-func (l *Ledger) StorageUsage() (disk.Usage, error) {
-	if !l.begin() {
-		return disk.Usage{}, disk.ErrClosed
-	}
-	defer l.end()
-	return l.db.Usage()
 }

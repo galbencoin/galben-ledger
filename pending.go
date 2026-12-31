@@ -12,16 +12,6 @@ import (
 	"galben.org/node/internal/validation"
 )
 
-// Reserve keeps the arrival order of an announced block while its body is
-// downloaded.
-func (l *Ledger) Reserve(h block.Header, id state.Hash) bool {
-	if !l.begin() {
-		return false
-	}
-	defer l.end()
-	return l.queue.Reserve(h, id)
-}
-
 // Cancel releases the reservation of a block that could not be reconstructed.
 func (l *Ledger) Cancel(h block.Header, id state.Hash) { l.queue.Cancel(h, id) }
 

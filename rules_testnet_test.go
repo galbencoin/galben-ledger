@@ -50,7 +50,7 @@ func TestTestnetRulesAcrossRestart(t *testing.T) {
 			stakes = append(stakes, stake)
 		}
 		job := must(l.Build(key.PublicKey(), pay, stakes))
-		raw, result := l.Complete(job, solve(job.Challenge(), true), key)
+		raw, result := l.CompleteFresh(job, solve(job.Challenge(), true), key)
 		if result.Status != validation.PendingActivation {
 			t.Fatal(h, result)
 		}
@@ -62,7 +62,7 @@ func TestTestnetRulesAcrossRestart(t *testing.T) {
 		if h >= 12 && len(raw) != r.MaxBlockSize {
 			t.Fatal("unexpected frame size", h, len(raw))
 		}
-		if h == 11 && b.CheckBody() == nil {
+		if h == 11 && b.CheckBodyWithRules(block.DefaultRules()) == nil {
 			t.Fatal("default profile accepted a missing deposit")
 		}
 		f.now = 3*h - 1
@@ -218,7 +218,7 @@ func TestStakeAdmissionAndRebase(t *testing.T) {
 				if size > transaction.StakeDepositSize+tc.extra {
 					beforeStatus = validation.Invalid
 				}
-				if got := pool.Add(tx, f.now); got.Status != beforeStatus {
+				if got := pool.AddWithLock(tx, f.now, nil); got.Status != beforeStatus {
 					t.Fatal("before stake", got)
 				}
 				pool.Rebase(after, nil, f.now)

@@ -46,6 +46,45 @@ func check(t testing.TB, err error) {
 
 func amount(s string) state.Amount { return must(monetary.ParseGLB(s)) }
 
+// Open opens a ledger without a logger.
+func Open(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, clock func() uint64) (*Ledger, error) {
+	return OpenWithLogger(c, net, raw, fetch, clock, nil)
+}
+
+// Adopt evaluates consecutive frames as one branch.
+func (l *Ledger) Adopt(frames [][]byte) error {
+	c := l.Branch()
+	defer c.Close()
+	return c.Adopt(frames)
+}
+
+// SetFetcher installs a source that ignores the height hint. Nil removes it.
+func (l *Ledger) SetFetcher(fetch func(state.Hash) ([]byte, func(), error)) {
+	if fetch == nil {
+		l.SetHistoryFetcher(nil, nil)
+		return
+	}
+	l.SetHistoryFetcher(func(id state.Hash, _ uint64, _ bool) ([]byte, func(), error) { return fetch(id) }, nil)
+}
+
+// ReinsertionStats returns the counters of detached blocks and transactions.
+func (l *Ledger) ReinsertionStats() ReinsertionStats {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	stats := l.reinsertion
+	stats.ReinsertionStats = l.pool.ReinsertionStats()
+	return stats
+}
+
+// Movements returns the history of an address, which must fit in one page.
+func (l *Ledger) Movements(a state.Address) ([]disk.Location, error) {
+	rows, next, err := l.MovementsPage(a, nil, disk.MaxMovementsPerPage)
+	if err == nil && next != nil {
+		err = errors.New("more than one page of movements")
+	}
+	return rows, err
+}
+
 type fixture struct {
 	key    *identity.PrivateKey
 	net    protocol.NetworkConfig
@@ -101,7 +140,7 @@ func solve(prefix mining.Challenge, valid bool) mining.Nonce {
 func (f *fixture) mine(t *testing.T, l *Ledger, key *identity.PrivateKey) []byte {
 	t.Helper()
 	j := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
-	raw, r := l.Complete(j, solve(j.Challenge(), true), key)
+	raw, r := l.CompleteFresh(j, solve(j.Challenge(), true), key)
 	if r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
@@ -188,7 +227,7 @@ func TestSlowBuildKeepsJob(t *testing.T) {
 	l.now = func() uint64 {
 		if reads++; reads == 2 {
 			f.now += interval
-			if r := l.pool.Add(f.withdraw(pay), f.now); r.Status != validation.Valid {
+			if r := l.pool.AddWithLock(f.withdraw(pay), f.now, nil); r.Status != validation.Valid {
 				t.Error(r)
 			}
 		}
@@ -234,11 +273,11 @@ func TestPoolMiningRestart(t *testing.T) {
 		t.Fatal("refresh")
 	}
 	f.now = 0
-	if _, r := l.Complete(first, solve(first.Challenge(), false), f.key); r.Err == nil {
+	if _, r := l.CompleteFresh(first, solve(first.Challenge(), false), f.key); r.Err == nil {
 		t.Fatal("invalid nonce")
 	}
 	raw := f.mine(t, l, f.key)
-	if _, r := l.Complete(first, solve(first.Challenge(), true), f.key); !errors.Is(r.Err, state.ErrParent) {
+	if _, r := l.CompleteFresh(first, solve(first.Challenge(), true), f.key); !errors.Is(r.Err, ErrStaleMiningJob) {
 		t.Fatal("stale job", r)
 	}
 	if l.Add(high).Status != validation.Invalid || len(must(l.Transactions())) != 0 {
@@ -476,7 +515,7 @@ func TestCircularFundingAndStake(t *testing.T) {
 	}
 	// Mature a reward for the staker; genesis reserves may hold only 1 GLB.
 	job := must(l.Build(f.key.PublicKey(), b, nil))
-	if _, r := l.Complete(job, solve(job.Challenge(), true), f.key); r.Status != validation.PendingActivation {
+	if _, r := l.CompleteFresh(job, solve(job.Challenge(), true), f.key); r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
 	f.now += block.MinimumBlockInterval
@@ -497,7 +536,7 @@ func TestCircularFundingAndStake(t *testing.T) {
 	}
 	job = must(l.Build(f.key.PublicKey(), a, stakes))
 	stake.Signature[0] ^= 1
-	if _, r := l.Complete(job, solve(job.Challenge(), true), f.key); r.Status != validation.PendingActivation {
+	if _, r := l.CompleteFresh(job, solve(job.Challenge(), true), f.key); r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
 	f.now += block.MinimumBlockInterval
@@ -671,7 +710,7 @@ func TestRetryFailedSave(t *testing.T) {
 	f := setup(t)
 	l := f.open(t, nil)
 	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
-	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), f.key)
 	if r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
@@ -759,7 +798,7 @@ func TestRebaseMatchesFullValidation(t *testing.T) {
 	other := f.withdraw(state.Address{7})
 	pool := mempool.New(l.validator, l.initial, 32*config.MiB)
 	for _, tx := range []transaction.Transaction{transfer, first, other} {
-		pool.Add(tx, 0)
+		pool.AddWithLock(tx, 0, nil)
 	}
 	l.Add(first)
 	f.mine(t, l, f.key)
@@ -770,7 +809,7 @@ func TestRebaseMatchesFullValidation(t *testing.T) {
 		check(t, err)
 		ref := mempool.New(l.validator, v, 32*config.MiB)
 		for _, tx := range before {
-			ref.Add(tx, f.now)
+			ref.AddWithLock(tx, f.now, nil)
 		}
 		pool.Rebase(v, nil, f.now)
 		count, used, pending, _ := pool.Stats()
@@ -813,7 +852,7 @@ func (f *fixture) history(t testing.TB, depth int, key *identity.PrivateKey) [][
 	v := must(genesis.InitializeGenesisState(f.net, f.raw))
 	validator := must(validation.New(f.cfg.Validation))
 	pool := mempool.New(validator, v, 32*config.MiB)
-	if pool.Add(f.withdraw(identity.DeriveAddress(key.PublicKey())), 0).Status != validation.Valid {
+	if pool.AddWithLock(f.withdraw(identity.DeriveAddress(key.PublicKey())), 0, nil).Status != validation.Valid {
 		t.Fatal("funding")
 	}
 	var frames [][]byte
@@ -831,7 +870,7 @@ func (f *fixture) history(t testing.TB, depth int, key *identity.PrivateKey) [][
 			reward = identity.DeriveAddress(key.PublicKey())
 		}
 		job := must(mining.Build(v, pool, key.PublicKey(), reward, stakes, now))
-		raw := must(job.Complete(solve(job.Challenge(), true), v, validator, key, now))
+		raw := must(job.Seal(solve(job.Challenge(), true), v, key, now))
 		r := validator.ValidateBytes(v, raw, now+block.MinimumBlockInterval)
 		if r.Status != validation.Valid {
 			t.Fatal(i, r)
@@ -875,10 +914,10 @@ func TestReservedMaintenance(t *testing.T) {
 			t.Fatal("lost work during foreground access")
 		}
 	}
-	if stats := l.PruneStats(); stats.Interruptions != pruneDeferrals || l.pruneSince.IsZero() {
-		t.Fatal(stats)
+	if l.deferrals != pruneDeferrals {
+		t.Fatal(l.deferrals)
 	}
-	if l.maintain() || l.dirty || l.PruneStats().PendingAge != 0 {
+	if l.maintain() || l.dirty || l.deferrals != 0 {
 		t.Fatal("reserved maintenance did not complete")
 	}
 	check(t, l.MaintenanceError())
@@ -891,7 +930,7 @@ func TestLocalSiblingOrder(t *testing.T) {
 		var ids []state.Hash
 		for _, key := range []*identity.PrivateKey{f.key, must(identity.GenerateKey())} {
 			job := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
-			raw, r := l.Complete(job, solve(job.Challenge(), true), key)
+			raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), key)
 			if r.Status != validation.PendingActivation {
 				t.Fatal(r)
 			}
@@ -923,7 +962,7 @@ func TestLocalLostAcknowledgement(t *testing.T) {
 		}
 		return 0, disk.ErrClosed
 	}, l.db.DropLocal, 0)
-	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), f.key)
 	if raw != nil || !errors.Is(r.Err, disk.ErrClosed) || r.Status == validation.PendingActivation {
 		t.Fatal("acknowledged an uncertain write")
 	}
@@ -963,7 +1002,7 @@ func TestLocalLostAcknowledgementRecovery(t *testing.T) {
 				}
 				return 0, lost
 			}, l.db.DropLocal, 0)
-			raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+			raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), f.key)
 			if raw != nil || !errors.Is(r.Err, lost) {
 				t.Fatal("acknowledged failed publication", r)
 			}
@@ -992,7 +1031,7 @@ func TestLocalLostAcknowledgementRecovery(t *testing.T) {
 			if scenario == "siblings" || scenario == "remote retry" {
 				key := must(identity.GenerateKey())
 				job = must(l.Build(key.PublicKey(), identity.Address{99}, nil))
-				other, r := l.Complete(job, solve(job.Challenge(), true), key)
+				other, r := l.CompleteFresh(job, solve(job.Challenge(), true), key)
 				if r.Status != validation.PendingActivation || len(other) == 0 {
 					t.Fatal(r)
 				}
@@ -1316,8 +1355,8 @@ func TestCloseDrainsLedger(t *testing.T) {
 			}
 			_, readErr := l.Block(genesis)
 			_, frameErr := l.Frame(genesis)
-			_, usageErr := l.StorageUsage()
-			for _, err := range []error{readErr, frameErr, usageErr, cursor.Adopt(frames), l.Adopt(frames), l.Process(), l.Compare(id), l.Submit(nil).Err} {
+			_, compareErr := l.CompareTip(id)
+			for _, err := range []error{readErr, frameErr, compareErr, cursor.Adopt(frames), l.Adopt(frames), l.Process(), l.Submit(nil).Err} {
 				if !errors.Is(err, disk.ErrClosed) {
 					t.Fatal("accepted new work during shutdown", err)
 				}
@@ -1422,7 +1461,7 @@ func TestAdmissionAcrossPublication(t *testing.T) {
 		t.Fatal("withdrawal history not rechecked", r)
 	}
 	for _, tx := range []transaction.Transaction{low, low, originalHigh, first, second, paid} {
-		ref.Add(tx, f.now)
+		ref.AddWithLock(tx, f.now, nil)
 	}
 	n, used, pending, rev := ref.Stats()
 	if a, b, c, d := l.pool.Stats(); a != n || b != used || c != pending || d != rev {
@@ -1634,30 +1673,22 @@ func TestMovementPages(t *testing.T) {
 		t.Fatal("side branch changed the active page")
 	}
 	for _, size := range []int{1, 3, disk.MaxMovementsPerPage} {
-		for _, reverse := range []bool{false, true} {
-			read := l.MovementsPage
-			want := slices.Clone(all)
-			if reverse {
-				read = l.LatestMovementsPage
-				slices.Reverse(want)
+		var after *disk.MovementCursor
+		var got []disk.Location
+		for {
+			part, next, err := l.MovementsPage(address, after, size)
+			check(t, err)
+			if len(part) != min(size, len(all)-len(got)) || len(part) == 0 {
+				t.Fatal("short, empty or oversized page", size, len(part))
 			}
-			var after *disk.MovementCursor
-			var got []disk.Location
-			for {
-				part, next, err := read(address, after, size)
-				check(t, err)
-				if len(part) != min(size, len(want)-len(got)) || len(part) == 0 {
-					t.Fatal("short, empty or oversized page", size, len(part))
-				}
-				got = append(got, part...)
-				if next == nil {
-					break
-				}
-				after = next
+			got = append(got, part...)
+			if next == nil {
+				break
 			}
-			if !slices.Equal(got, want) {
-				t.Fatal("missing, duplicated or reordered movements", size, reverse)
-			}
+			after = next
+		}
+		if !slices.Equal(got, all) {
+			t.Fatal("missing, duplicated or reordered movements", size)
 		}
 	}
 	for _, limit := range []int{-1, 0, disk.MaxMovementsPerPage + 1} {
@@ -1673,16 +1704,13 @@ func TestMovementPages(t *testing.T) {
 	if _, _, err := l.MovementsPage(state.Address{98}, cursor, 1); !errors.Is(err, disk.ErrInvalidCursor) {
 		t.Fatal("wrong address accepted", err)
 	}
-	if _, _, err := l.LatestMovementsPage(address, cursor, 1); !errors.Is(err, disk.ErrInvalidCursor) {
-		t.Fatal("wrong direction accepted", err)
-	}
 	check(t, l.Adopt(side[3:]))
 	if _, _, err := l.MovementsPage(address, cursor, 3); !errors.Is(err, disk.ErrCursorExpired) {
 		t.Fatal("cursor survived reorganization", err)
 	}
 	got, next, err := l.MovementsPage(address, nil, disk.MaxMovementsPerPage)
 	check(t, err)
-	if next != nil || len(got) != 10 || !slices.Equal(got, must(l.Movements(address))) {
+	if next != nil || len(got) != 10 {
 		t.Fatal("unexpected reorganized history")
 	}
 	for _, loc := range got {

@@ -12,7 +12,7 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 
 ## Lifecycle
 
-`Open` and `OpenWithLogger` receive the local configuration, the network configuration and the original genesis bytes. A new data directory is initialized with the genesis block. An existing one is restored and audited, and unfinished local blocks are recovered.
+`OpenWithLogger` receives the local configuration, the network configuration and the original genesis bytes. A new data directory is initialized with the genesis block. An existing one is restored and audited, and unfinished local blocks are recovered.
 
 A background task prunes storage. The owner must call `Process` periodically, because activation times and future timestamps depend on the clock. `galben-p2p-service` calls it once per second.
 
@@ -23,18 +23,18 @@ A background task prunes storage. The owner must call `Process` periodically, be
 | Area | Functions |
 | --- | --- |
 | Blocks | `Submit`, `Process`, `Promoted`, `Block`, `Record`, `ActiveHash`, `Frame` |
-| Branches | `Adopt`, `Branch`, `Compare`, `CompareTip` |
+| Branches | `Branch`, `CompareTip` |
 | State | `View`, `ChainSnapshot`, `NetworkStatus`, `HasPendingActivation` |
 | Transactions | `Add`, `CheckTransaction`, `Transaction`, `Transactions` |
-| Address history | `Movements`, `MovementsPage`, `LatestMovementsPage` |
-| Mining | `Build`, `Refresh`, `CompleteFresh`, `Complete` |
-| Maintenance | `MaintenanceError`, `StorageUsage`, `PruneStats`, `ReinsertionStats` |
+| Address history | `MovementsPage` |
+| Mining | `Build`, `Refresh`, `CompleteFresh` |
+| Maintenance | `MaintenanceError` |
 
 - `Transaction` requires the transaction index, and address history requires the address index.
 - `HasPendingActivation` reports a waiting block that can replace the active tip. Blocks with less work, or with the same work and height, do not count.
 - `Promoted` returns, once, the blocks that waited for the local clock and are now valid. The host is responsible for relaying them.
 - `Add` only admits a transaction to the local pool. The host is responsible for relaying it.
-- `CompleteFresh` rejects expired jobs and jobs for another tip with `ErrStaleMiningJob`. A mempool change alone does not make a job stale. `Complete` does not apply this check.
+- `CompleteFresh` rejects expired jobs and jobs for another tip with `ErrStaleMiningJob`. A mempool change alone does not make a job stale.
 
 ## Recovering local blocks
 
@@ -44,9 +44,9 @@ If a restart reduces the pending block count or byte budget below the stored bac
 
 The ledger activates a branch only when it has more accumulated work than the active tip, or the same work and a greater height. It validates every block of the branch before changing the active tip, and the change is durable before it becomes visible. The ledger tries to return eligible transactions from detached blocks to the pool.
 
-The reinsertion queue holds at most `transaction.MaxTransactionValidityBlocks` detached blocks. `ReinsertionStats().DroppedBlocks` counts blocks omitted because the queue was full, including overflow when retries merge with newly detached blocks. It counts blocks, not individual transactions. The count survives successful retries and resets when the ledger reopens.
+The reinsertion queue holds at most `transaction.MaxTransactionValidityBlocks` detached blocks. When the queue is full, including overflow when retries merge with newly detached blocks, the ledger omits the blocks that do not fit and `MaintenanceError` reports `validation.ErrCapacity`.
 
-A reorganization can start at any depth. If a required block body has been pruned, the ledger requests it through the fetch callback passed to `Open`, or the one set later with `SetFetcher` or `SetHistoryFetcher`. Until a source answers, the affected branch reports `ErrHistoryPending`. `Process` retries each missing body after a delay of one second to one minute, and `WakeHistory` clears these delays when a new source appears.
+A reorganization can start at any depth. If a required block body has been pruned, the ledger requests it through the fetch callback passed to `OpenWithLogger`, or the one set later with `SetHistoryFetcher`. Until a source answers, the affected branch reports `ErrHistoryPending`. `Process` retries each missing body after a delay of one second to one minute, and `WakeHistory` clears these delays when a new source appears.
 
 A body that fails its checksum is requested in the same way and replaced in storage after verification. `Process` requests at most one of these bodies per call. Damaged undo data makes a reorganization replay the chain from genesis, as when the data has been pruned.
 
@@ -88,9 +88,9 @@ Every `Process` call performs these steps in order:
 
 | Port | Direction | Adapters |
 | --- | --- | --- |
-| `Fetch`, `SetFetcher` or `SetHistoryFetcher` | Outbound | `galben-p2p-service` downloads the missing body from a peer. Tests use functions in memory. |
-| `clock func() uint64` in `Open` | Outbound | System time by default |
-| `block.Signer` in `Complete` and `CompleteFresh` | Outbound | `*identity.PrivateKey` or an external signer |
+| `Fetch` or `SetHistoryFetcher` | Outbound | `galben-p2p-service` downloads the missing body from a peer. Tests use functions in memory. |
+| `clock func() uint64` in `OpenWithLogger` | Outbound | System time by default |
+| `block.Signer` in `CompleteFresh` | Outbound | `*identity.PrivateKey` or an external signer |
 | Hooks of `validation.Pending` | Connected here | `disk.Store` implements them |
 | Ledger methods | Inbound | `galben-p2p-service` for blocks and peers, and `galben-node` for queries, transactions and mining |
 
@@ -123,7 +123,7 @@ import (
 
 // run opens a ledger without network sources and drives it until ctx ends.
 func run(ctx context.Context, cfg config.Config, net protocol.NetworkConfig, genesis []byte) (err error) {
-	l, err := ledger.Open(cfg, net, genesis, nil, nil)
+	l, err := ledger.OpenWithLogger(cfg, net, genesis, nil, nil, nil)
 	if err != nil {
 		return err
 	}

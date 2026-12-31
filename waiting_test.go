@@ -139,7 +139,7 @@ func TestLocalLowerCandidate(t *testing.T) {
 	check(t, l.Adopt(main))
 	f.now = 3 * block.MinimumBlockInterval
 	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
-	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), f.key)
 	if r.Status != validation.PendingActivation || !l.HasPendingActivation() {
 		t.Fatal("local block does not pause mining", r)
 	}

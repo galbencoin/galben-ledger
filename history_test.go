@@ -173,7 +173,7 @@ func TestLocalActivationAcrossRestarts(t *testing.T) {
 	f.mine(t, l, f.key)
 	parent := l.View().Tip()
 	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
-	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), f.key)
 	if r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
@@ -218,7 +218,7 @@ func TestLocalIntentBeforePublication(t *testing.T) {
 	f := setup(t)
 	l := f.open(t, nil)
 	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
-	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), f.key)
 	if r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
@@ -249,7 +249,7 @@ func TestLocalChangedTip(t *testing.T) {
 	sibling := other.mine(t, remote, must(identity.GenerateKey()))
 	l := f.open(t, nil)
 	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
-	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), f.key)
 	if r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
@@ -395,7 +395,7 @@ func TestResumeRetainedPath(t *testing.T) {
 	check(t, cursor.Adopt(side[:3]))
 	last := state.Hash(side[2][:block.HashSize])
 	gap := state.Hash(side[1][:block.HashSize])
-	if id, h, ok := cursor.Resume(); !ok || id != last || h != 3 || l.View() != base || l.HasPendingActivation() {
+	if id, h, ok, err := cursor.ResumeChecked(); err != nil || !ok || id != last || h != 3 || l.View() != base || l.HasPendingActivation() {
 		t.Fatal("invalid checkpoint or premature publication", id == last, h, ok, l.View() == base, l.HasPendingActivation())
 	}
 	replays := l.replays.Load()
@@ -406,7 +406,7 @@ func TestResumeRetainedPath(t *testing.T) {
 	last = state.Hash(side[3][:block.HashSize])
 	record := must(l.Record(gap))
 	check(t, l.Close())
-	if _, _, ok := cursor.Resume(); ok {
+	if _, _, ok, err := cursor.ResumeChecked(); ok || !errors.Is(err, disk.ErrClosed) {
 		t.Fatal("closed cursor resumed")
 	}
 	pruneFixture(t, f, map[state.Hash]disk.Record{gap: record})
@@ -422,13 +422,13 @@ func TestResumeRetainedPath(t *testing.T) {
 	v, fork, err := l.resolve(base, last, false)
 	check(t, err)
 	cursor = &Branch{l: l, base: base, view: v, fork: fork}
-	if _, _, ok := cursor.Resume(); ok || requests[gap] != 1 || len(requests) != 1 {
+	if _, _, ok, _ := cursor.ResumeChecked(); ok || requests[gap] != 1 || len(requests) != 1 {
 		t.Fatal("pruned interior body treated as retained", requests)
 	}
 	v, fork, err = l.resolve(base, last, true)
 	check(t, err)
 	cursor = &Branch{l: l, base: base, view: v, fork: fork}
-	if id, h, ok := cursor.Resume(); !ok || id != last || h != 4 || requests[gap] != 2 || len(requests) != 1 || l.HasPendingActivation() {
+	if id, h, ok, err := cursor.ResumeChecked(); err != nil || !ok || id != last || h != 4 || requests[gap] != 2 || len(requests) != 1 || l.HasPendingActivation() {
 		t.Fatal("failed to rebuild only missing history", requests)
 	}
 }
@@ -563,7 +563,7 @@ func TestLocalRecoveryReducedLimits(t *testing.T) {
 				}
 				key := must(identity.GenerateKey())
 				job := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
-				raw, r := l.Complete(job, solve(job.Challenge(), true), key)
+				raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), key)
 				if r.Status != validation.PendingActivation {
 					t.Fatal(r)
 				}
@@ -612,7 +612,7 @@ func TestLocalRecoveryReducedLimits(t *testing.T) {
 			}
 			key := must(identity.GenerateKey())
 			job := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
-			if raw, r := l.Complete(job, solve(job.Challenge(), true), key); raw != nil || (!errors.Is(r.Err, disk.ErrLocalCapacity) && !errors.Is(r.Err, validation.ErrCapacity)) {
+			if raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), key); raw != nil || (!errors.Is(r.Err, disk.ErrLocalCapacity) && !errors.Is(r.Err, validation.ErrCapacity)) {
 				t.Fatal("admitted new local work above budget", r)
 			}
 			signed := must(job.Seal(solve(job.Challenge(), true), l.View(), key, f.now))
@@ -620,7 +620,7 @@ func TestLocalRecoveryReducedLimits(t *testing.T) {
 				t.Fatal("storage admitted a new record above budget", err)
 			}
 			if scenario == "oversized" {
-				q := must(validation.New(f.cfg.Validation)).NewPending(func() uint64 { return f.now })
+				q := must(validation.New(f.cfg.Validation)).NewPendingWithTimeout(func() uint64 { return f.now }, 0)
 				if r := q.RestoreLocal(l.View(), frames[0], before[0].Order); r.Status != validation.PendingActivation {
 					t.Fatal(r)
 				}
@@ -667,7 +667,7 @@ func TestLocalRecoveryBeforeRemoteAdmission(t *testing.T) {
 	for range 2 {
 		key := must(identity.GenerateKey())
 		job := must(l.Build(key.PublicKey(), identity.Address{99}, nil))
-		raw, r := l.Complete(job, solve(job.Challenge(), true), key)
+		raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), key)
 		if r.Status != validation.PendingActivation {
 			t.Fatal(r)
 		}
@@ -710,7 +710,7 @@ func TestProcessPreservesReservation(t *testing.T) {
 	first, second := f.seal(l), f.seal(l)
 	var b block.Block
 	check(t, b.UnmarshalBinary(first))
-	if !l.Reserve(b.Header, b.Hash) {
+	if !l.ReserveArrival(b.Header, b.Hash, l.Arrival()) {
 		t.Fatal("reservation")
 	}
 	// Simulate a scheduled family whose last frame expired during Sweep.

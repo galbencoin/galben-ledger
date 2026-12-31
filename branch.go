@@ -57,23 +57,10 @@ func invalidBlock(frame *disk.Frame, cfg protocol.NetworkConfig, err error) *Inv
 	return &InvalidBlockError{frame.Hash(), frame.Verify(cfg.ChainID, block.RulesFor(cfg)) == nil, err}
 }
 
-// SetFetcher transfers ownership of a transport permit with each frame.
-// Providers without cancellation must bound their own I/O and release time.
-func (l *Ledger) SetFetcher(fetch func(state.Hash) ([]byte, func(), error)) {
-	if !l.begin() {
-		return
-	}
-	defer l.end()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.fetchFrame = fetch
-	l.fetchHistory, l.historyResolved = nil, nil
-	l.wakeHistory()
-}
-
-// SetHistoryFetcher supplies a local height hint when the header survived
-// pruning. Neither callback runs under the ledger lock. Use Stopping to
-// interrupt downloads or supply a provider that returns independently.
+// SetHistoryFetcher transfers ownership of a transport permit with each frame
+// and supplies a local height hint when the header survived pruning. Neither
+// callback runs under the ledger lock. Use Stopping to interrupt downloads or
+// supply a provider that returns independently.
 func (l *Ledger) SetHistoryFetcher(fetch func(state.Hash, uint64, bool) ([]byte, func(), error), resolved func(state.Hash)) {
 	if !l.begin() {
 		return
@@ -81,7 +68,6 @@ func (l *Ledger) SetHistoryFetcher(fetch func(state.Hash, uint64, bool) ([]byte,
 	defer l.end()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.fetchFrame = nil
 	l.fetchHistory, l.historyResolved = fetch, resolved
 	l.wakeHistory()
 }
@@ -92,11 +78,10 @@ func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 	release := func() {}
 	raw, err := l.db.Block(id)
 	l.mu.RLock()
-	fetch, history, resolved := l.fetchFrame, l.fetchHistory, l.historyResolved
+	history, resolved := l.fetchHistory, l.historyResolved
 	l.mu.RUnlock()
 	// A damaged body needs the same external source as a pruned one.
-	// Prefer the history callback, then the frame callback, and finally the
-	// one given to Open.
+	// Prefer the history callback over the one given to OpenWithLogger.
 	if errors.Is(err, disk.ErrMissing) || errors.Is(err, disk.ErrDamaged) {
 		resolved = nil
 		local := err
@@ -106,8 +91,6 @@ func (l *Ledger) body(id state.Hash) ([]byte, func(), error) {
 				return nil, nil, e
 			}
 			raw, release, err = history(id, rec.Header.Height, e == nil)
-		} else if fetch != nil {
-			raw, release, err = fetch(id)
 		} else if l.fetch != nil {
 			raw, err = l.fetch(id)
 		}
@@ -490,19 +473,11 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 
 // Unavailable counts displaced blocks first found without a local body.
 // They are retried until they expire and do not raise a maintenance error.
-// DroppedBlocks counts blocks skipped due to queue capacity since Open.
+// DroppedBlocks counts blocks skipped due to queue capacity since the ledger
+// opened.
 type ReinsertionStats struct {
 	mempool.ReinsertionStats
 	ReadErrors, Unavailable, DroppedBlocks uint64
-}
-
-// ReinsertionStats returns the counters of detached blocks and transactions.
-func (l *Ledger) ReinsertionStats() ReinsertionStats {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	stats := l.reinsertion
-	stats.ReinsertionStats = l.pool.ReinsertionStats()
-	return stats
 }
 
 // detachedBlock is an abandoned block whose transactions may return to the
@@ -692,15 +667,9 @@ func (c *Branch) protect(id state.Hash) error {
 	return nil
 }
 
-// Resume returns a locator anchor only for the exact active view and a
-// still-linked, retained side path. It never stages or publishes a prefix.
-func (c *Branch) Resume() (state.Hash, uint64, bool) {
-	// Callers probing availability only cannot use an unreadable anchor.
-	id, height, ok, err := c.ResumeChecked()
-	return id, height, ok && err == nil
-}
-
-// ResumeChecked distinguishes an obsolete cursor from a failed anchor read.
+// ResumeChecked returns a locator anchor only for the exact active view and a
+// still-linked, retained side path. It never stages or publishes a prefix. The
+// error distinguishes an obsolete cursor from a failed anchor read.
 func (c *Branch) ResumeChecked() (state.Hash, uint64, bool, error) {
 	l := c.l
 	if c.view == nil {
@@ -729,16 +698,9 @@ func (c *Branch) ResumeChecked() (state.Hash, uint64, bool, error) {
 	return c.view.Tip(), c.view.Height(), true, nil
 }
 
-// Adopt evaluates a contiguous historical branch as one unit. Individual
-// validated records may survive interruption, but the active tip changes once.
-func (l *Ledger) Adopt(frames [][]byte) error {
-	c := l.Branch()
-	defer c.Close()
-	return c.Adopt(frames)
-}
-
 // Adopt validates and stores consecutive frames, and then tries to activate
-// the last one. Later calls continue from the same cursor.
+// the last one. Individual validated records may survive interruption, but the
+// active tip changes once. Later calls continue from the same cursor.
 func (c *Branch) Adopt(frames [][]byte) error {
 	return c.adopt(len(frames), func(i int) (*disk.Frame, error) {
 		return disk.DecodeFrameWithRules(frames[i], block.RulesFor(c.l.initial.Config()))
@@ -846,14 +808,9 @@ type Comparison struct {
 	Better bool
 }
 
-// Compare uses only locally validated work. A stored header is not a decision.
-func (l *Ledger) Compare(id state.Hash) error {
-	_, err := l.CompareTip(id)
-	return err
-}
-
 // CompareTip activates a stored block if its branch wins, and returns the
-// comparison. It can request missing bodies.
+// comparison. It uses only locally validated work, since a stored header is not
+// a decision. It can request missing bodies.
 func (l *Ledger) CompareTip(id state.Hash) (Comparison, error) {
 	if !l.begin() {
 		return Comparison{}, disk.ErrClosed

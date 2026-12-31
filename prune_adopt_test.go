@@ -128,7 +128,7 @@ func TestAbandonedCursor(t *testing.T) {
 		t.Fatal("invalid frame accepted")
 	}
 	pruneAll(l)
-	if id, height, ok := cursor.Resume(); !ok || id != frameID(side[2]) || height != 3 {
+	if id, height, ok, err := cursor.ResumeChecked(); err != nil || !ok || id != frameID(side[2]) || height != 3 {
 		t.Fatal("lost the last valid prefix")
 	}
 	for range 2 {

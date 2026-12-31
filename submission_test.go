@@ -255,7 +255,7 @@ func TestSlowSourceKeepsLocalActivation(t *testing.T) {
 	f := setup(t)
 	l, _, _ := missingIntent(t, f)
 	job := must(l.Build(f.key.PublicKey(), identity.Address{99}, nil))
-	raw, r := l.Complete(job, solve(job.Challenge(), true), f.key)
+	raw, r := l.CompleteFresh(job, solve(job.Challenge(), true), f.key)
 	if r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
@@ -299,13 +299,13 @@ func TestNetworkFacade(t *testing.T) {
 	if page := l.PoolPage(nil); len(page) != 1 || page[0] != id || len(l.PoolPage(id[:])) != 0 {
 		t.Fatal("wrong pool page", page)
 	}
-	if !bytes.Equal(l.Match(short), raw) || len(matches) != 2 || !bytes.Equal(matches[0], raw) || matches[1] != nil {
+	if len(matches) != 2 || !bytes.Equal(matches[0], raw) || matches[1] != nil {
 		t.Fatal("wrong pool match")
 	}
 	frame := f.seal(l)
 	var h block.Header
 	check(t, h.UnmarshalBinary(frame[block.HashSize:block.HashSize+block.HeaderSize]))
-	if !l.ReserveArrival(h, frameID(frame), l.Arrival()) || l.Reserve(h, frameID(frame)) {
+	if !l.ReserveArrival(h, frameID(frame), l.Arrival()) || l.ReserveArrival(h, frameID(frame), l.Arrival()) {
 		t.Fatal("reservation was not exclusive")
 	}
 	l.Cancel(h, frameID(frame))

@@ -54,10 +54,9 @@ func (l *Ledger) Frame(id state.Hash) ([]byte, error) {
 	return l.db.Block(id)
 }
 
-// PoolPage, PoolRaw and Match give the network access to the pool.
+// PoolPage and PoolRaw give the network access to the pool.
 func (l *Ledger) PoolPage(cursor []byte) []state.ID { return l.pool.Page(cursor) }
 func (l *Ledger) PoolRaw(id state.ID) []byte        { return l.pool.Raw(id) }
-func (l *Ledger) Match(k p2p.Short) []byte          { return l.pool.Match(k) }
 
 // Now returns the ledger clock in Unix seconds, or zero after closing.
 func (l *Ledger) Now() uint64 {

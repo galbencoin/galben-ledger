@@ -257,7 +257,7 @@ func TestRestoredPrefixKeepsBodies(t *testing.T) {
 				if route == "adopt" {
 					check(t, l.Adopt(side[depth:]))
 				} else {
-					check(t, l.Compare(frameID(side[depth])))
+					must(l.CompareTip(frameID(side[depth])))
 				}
 				if l.View().Tip() != frameID(side[depth]) {
 					t.Fatal("branch did not activate")
