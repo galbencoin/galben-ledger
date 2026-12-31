@@ -75,6 +75,7 @@ type Ledger struct {
 	waiting            []disk.LocalCandidate
 	waitingRevision    uint64
 	reinsertion        ReinsertionStats
+	logger, jobLogger  *slog.Logger
 }
 
 // OpenWithLogger opens the storage, restores or initializes the state, and
@@ -88,6 +89,7 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	if err != nil {
 		return nil, err
 	}
+	start := time.Now()
 	db, err := disk.OpenWithLogger(c, net, logger)
 	if err != nil {
 		return nil, err
@@ -131,7 +133,7 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	if _, err = db.Block(active.Tip()); err != nil && !errors.Is(err, disk.ErrDamaged) {
 		return nil, err
 	}
-	validator, err := validation.New(c.Validation)
+	validator, err := validation.NewWithLogger(c.Validation, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +141,11 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	if clock == nil {
 		clock = func() uint64 { return uint64(time.Now().Unix()) }
 	}
-	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPendingWithTimeout(clock, c.ReconstructionTimeout), pool: mempool.New(validator, active, c.MempoolMiB*config.MiB), now: clock, pending: map[state.Hash]uint64{}, prepared: map[state.Hash]bool{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
+	l := &Ledger{cfg: c, db: db, initial: initial, active: active, validator: validator, queue: validator.NewPendingWithTimeout(clock, c.ReconstructionTimeout), pool: mempool.NewWithLogger(validator, active, c.MempoolMiB*config.MiB, logger), now: clock, pending: map[state.Hash]uint64{}, prepared: map[state.Hash]bool{}, stop: make(chan struct{}), done: make(chan struct{}), dirty: true}
+	if logger != nil {
+		l.logger = logger.With("component", "ledger")
+		l.jobLogger = logger.With("component", "mining")
+	}
 	// Install the storage hooks that the queue needs.
 	l.queue.SetHistoryProtector(db.ProtectHistory)
 	l.retries, l.sources = make(map[state.Hash]retryState), make(map[state.Hash]retryState)
@@ -166,6 +172,9 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 		return false
 	})
 	// Finish the activations and local blocks that were pending.
+	if n := len(db.Pending()); n != 0 || len(l.waiting) != 0 {
+		l.log().Info("[ledger] Recovering unfinished blocks", "pending_activations", n, "local_candidates", len(l.waiting))
+	}
 	if len(l.waiting) == 0 {
 		missing, err := l.recoverPending()
 		l.report("recovery", errors.Join(err, l.recoverHistory(missing)))
@@ -177,6 +186,7 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 		return nil, err
 	}
 	success = true
+	l.log().Info("[ledger] Ledger ready", "height", l.View().Height(), "tip", hashValue(l.View().Tip()), "earliest", db.Earliest(), "duration", time.Since(start).Round(time.Millisecond))
 	go l.background()
 	return l, nil
 }
@@ -221,6 +231,7 @@ func (l *Ledger) maintain() bool {
 	// Nothing has changed since the last complete pass.
 	if !l.dirty && l.db.PruneRevision() == l.prunedRevision {
 		if err := l.db.CheckPressure(); err != nil {
+			l.logIssue("prune", err)
 			l.issues["prune"] = err
 			l.dirty = true
 			return false
@@ -243,6 +254,7 @@ func (l *Ledger) maintain() bool {
 		return true
 	}
 	l.deferrals = 0
+	l.logIssue("prune", err)
 	if err != nil {
 		l.issues["prune"] = err
 		return false
@@ -276,6 +288,7 @@ func (l *Ledger) MaintenanceError() error {
 func (l *Ledger) report(op string, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.logIssue(op, err)
 	if err == nil {
 		delete(l.issues, op)
 	} else {
@@ -329,6 +342,7 @@ func (l *Ledger) BeginClose() {
 	case <-l.stop:
 	default:
 		close(l.stop)
+		l.log().Debug("[ledger] New operations rejected; stopping")
 	}
 }
 
@@ -336,9 +350,14 @@ func (l *Ledger) BeginClose() {
 func (l *Ledger) Close() error {
 	l.BeginClose()
 	l.closeOnce.Do(func() {
+		start := time.Now()
 		<-l.done
 		l.operations.Wait()
 		l.closeErr = l.db.Close()
+		if l.closeErr != nil {
+			l.log().Error("[ledger] Close storage failed", "cause", Cause(l.closeErr))
+		}
+		l.log().Info("[ledger] Ledger closed", "height", l.View().Height(), "replayed_blocks", l.replays.Load(), "undone_blocks", l.rollbacks.Load(), "duration", time.Since(start).Round(time.Millisecond))
 	})
 	return l.closeErr
 }
@@ -441,7 +460,7 @@ func (l *Ledger) Build(pk identity.PublicKey, reward identity.Address, stakes []
 	defer l.end()
 	var job *mining.Job
 	err := l.withPool(func(v *state.View) (err error) {
-		job, err = mining.Build(v, l.pool, pk, reward, stakes, l.now())
+		job, err = mining.BuildWithLogger(v, l.pool, pk, reward, stakes, l.now(), l.jobLogger)
 		return err
 	})
 	if err != nil {

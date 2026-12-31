@@ -91,6 +91,7 @@ Every `Process` call performs these steps in order:
 | `Fetch` or `SetHistoryFetcher` | Outbound | `galben-p2p-service` downloads the missing body from a peer. Tests use functions in memory. |
 | `clock func() uint64` in `OpenWithLogger` | Outbound | System time by default |
 | `block.Signer` in `CompleteFresh` | Outbound | `*identity.PrivateKey` or an external signer |
+| `*slog.Logger` in `OpenWithLogger` | Outbound, optional | `[ledger]` messages, and those of the storage, validation, mempool and mining modules |
 | Hooks of `validation.Pending` | Connected here | `disk.Store` implements them |
 | Ledger methods | Inbound | `galben-p2p-service` for blocks and peers, and `galben-node` for queries, transactions and mining |
 

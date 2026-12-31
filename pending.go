@@ -27,7 +27,9 @@ func (l *Ledger) Submit(raw []byte) validation.Result {
 
 // Validation against immutable parents can proceed concurrently. Serialize
 // only the handoff to fork choice and the durable commit.
-func (l *Ledger) submit(raw []byte, expected *state.View) validation.Result {
+func (l *Ledger) submit(raw []byte, expected *state.View) (result validation.Result) {
+	start := time.Now()
+	defer func() { l.logSubmission(raw, expected != nil, result, time.Since(start)) }()
 	// Local jobs must keep their exact parent. SaveLocal checks it again with
 	// the durable tip, so validation needs no lock and leaves no stale record.
 	var parent *state.View
@@ -303,6 +305,9 @@ func (l *Ledger) restoreLocals(changedOnly bool) error {
 			retry = append(retry, c)
 		}
 		result = errors.Join(result, err)
+	}
+	if done := len(l.waiting) - len(retry); done != 0 {
+		l.log().Debug("[ledger] Local blocks restored", "blocks", done, "waiting", len(retry))
 	}
 	if len(retry) == 0 {
 		retry = nil

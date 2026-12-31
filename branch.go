@@ -192,7 +192,10 @@ func (l *Ledger) ancestor(base *state.View, height uint64) (*state.View, error) 
 	}
 	// Start from genesis, which is always available.
 	v = l.initial
+	l.log().Info("[ledger] Undo data unavailable; replaying the chain from genesis", "height", height)
+	replayed := l.progress("[ledger] Replaying the chain from genesis")
 	for v.Height() < height {
+		replayed(v.Height(), height)
 		id, e := viewHash(base, v.Height()+1)
 		if e != nil {
 			return nil, e
@@ -282,7 +285,9 @@ func (l *Ledger) resolve(base *state.View, id state.Hash, save bool) (*state.Vie
 				if e != nil {
 					return nil, 0, e
 				}
+				rebuilt := l.progress("[ledger] Rebuilding a branch")
 				for i := len(path) - 1; i >= 0; i-- {
+					rebuilt(uint64(len(path)-1-i), uint64(len(path)))
 					v, e = l.replay(v, path[i], save)
 					if e != nil {
 						return nil, 0, e
@@ -427,6 +432,7 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 	// The change becomes durable here, before it is visible to anyone.
 	if err := activate(old.Tip(), v); err != nil {
 		if errors.Is(err, disk.ErrUncertain) {
+			l.logIssue("activation", err)
 			l.issues["activation"] = err
 			// Close waits for this operation. Only stop admission here.
 			l.BeginClose()
@@ -440,7 +446,9 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 	// Move the pool to the new tip and queue the transactions of the old
 	// branch.
 	l.pool.Rebase(v, nil, now)
+	l.log().Debug("[ledger] Chain tip activated", "height", v.Height(), "tip", hashValue(v.Tip()), "blocks", v.Height()-fork)
 	if fork < old.Height() {
+		l.log().Info("[ledger] Chain reorganized", "height", v.Height(), "tip", hashValue(v.Tip()), "fork_height", fork, "detached_blocks", old.Height()-fork, "attached_blocks", v.Height()-fork)
 		branch := new(detachedBranch)
 		for h := fork; h < old.Height(); {
 			h++
@@ -449,10 +457,12 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 			}
 			id, err := viewHash(old, h)
 			if err != nil {
+				l.logIssue("detached", err)
 				l.issues["detached"] = err
 				continue
 			}
 			if len(l.detached) >= transaction.MaxTransactionValidityBlocks {
+				l.logIssue("detached", validation.ErrCapacity)
 				l.issues["detached"] = validation.ErrCapacity
 				l.reinsertion.DroppedBlocks += old.Height() - h + 1
 				break
@@ -561,6 +571,9 @@ func (l *Ledger) retryDetached(remote bool) {
 		}
 		retry = append(retry, item)
 	}
+	if done := len(pending) - len(retry); done != 0 {
+		l.log().Debug("[ledger] Detached blocks returned to the pool", "blocks", done, "waiting", len(retry))
+	}
 	var dropped []detachedBlock
 	l.mu.Lock()
 	// Blocks detached during this call go after the retries.
@@ -570,6 +583,7 @@ func (l *Ledger) retryDetached(remote bool) {
 		l.reinsertion.DroppedBlocks += uint64(len(dropped))
 		result = validation.ErrCapacity
 	}
+	l.logIssue("detached", result)
 	if result == nil {
 		delete(l.issues, "detached")
 	} else {
@@ -858,7 +872,10 @@ func (l *Ledger) compareTip(id state.Hash, remote bool) (Comparison, error) {
 func (l *Ledger) recoverPending() ([]state.Hash, error) {
 	var missing []state.Hash
 	var result error
-	for _, id := range l.db.Pending() {
+	ids := l.db.Pending()
+	recovered := l.progress("[ledger] Recovering pending activations")
+	for i, id := range ids {
+		recovered(uint64(i), uint64(len(ids)))
 		_, err := l.compareTip(id, false)
 		if errors.Is(err, ErrHistoryPending) {
 			missing = append(missing, id)
