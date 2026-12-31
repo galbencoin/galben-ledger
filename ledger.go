@@ -2,6 +2,7 @@
 package ledger
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -82,6 +83,13 @@ type Ledger struct {
 // recovers the work that was unfinished when the node stopped. A nil clock
 // selects the system time.
 func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, clock func() uint64, logger *slog.Logger) (*Ledger, error) {
+	return OpenWithProgress(context.Background(), c, net, raw, fetch, clock, logger, nil)
+}
+
+// OpenWithProgress is OpenWithLogger with cancellation and an optional report
+// of the advance. The context only limits the opening. After a cancelled one,
+// the next opening finishes the work that is left.
+func OpenWithProgress(ctx context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, fetch Fetch, clock func() uint64, logger *slog.Logger, progress disk.Progress) (*Ledger, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -90,7 +98,7 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 		return nil, err
 	}
 	start := time.Now()
-	db, err := disk.OpenWithLogger(c, net, logger)
+	db, err := disk.OpenWithProgress(ctx, c, net, logger, progress)
 	if err != nil {
 		return nil, err
 	}
@@ -174,6 +182,7 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	// Finish the activations and local blocks that were pending.
 	if n := len(db.Pending()); n != 0 || len(l.waiting) != 0 {
 		l.log().Info("[ledger] Recovering unfinished blocks", "pending_activations", n, "local_candidates", len(l.waiting))
+		db.Report(disk.StageRecovering, 0, uint64(n+len(l.waiting)))
 	}
 	if len(l.waiting) == 0 {
 		missing, err := l.recoverPending()
@@ -185,6 +194,11 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, raw []byte, fet
 	if err = db.PersistenceError(); err != nil {
 		return nil, err
 	}
+	// The intents that a cancelled recovery leaves are still stored.
+	if err = db.Interrupted(); err != nil {
+		return nil, err
+	}
+	db.Opened()
 	success = true
 	l.log().Info("[ledger] Ledger ready", "height", l.View().Height(), "tip", hashValue(l.View().Tip()), "earliest", db.Earliest(), "duration", time.Since(start).Round(time.Millisecond))
 	go l.background()
@@ -398,12 +412,21 @@ func (l *Ledger) ActiveHash(height uint64) (state.Hash, error) {
 // MovementsPage returns retained active movements in ascending height and
 // offset order. Use nil initially and restart on disk.ErrCursorExpired.
 func (l *Ledger) MovementsPage(a state.Address, after *disk.MovementCursor, limit int) ([]disk.Location, *disk.MovementCursor, error) {
+	return l.MovementsPageFrom(a, 0, after, limit)
+}
+
+// MovementsPageFrom is MovementsPage without the movements below a height.
+func (l *Ledger) MovementsPageFrom(a state.Address, height uint64, after *disk.MovementCursor, limit int) ([]disk.Location, *disk.MovementCursor, error) {
 	if !l.begin() {
 		return nil, nil, disk.ErrClosed
 	}
 	defer l.end()
-	return l.db.MovementsPage(a, after, limit)
+	return l.db.MovementsPageFrom(a, height, after, limit)
 }
+
+// Earliest returns the first height whose block bodies are available from there
+// to the tip. It is zero if the history is complete.
+func (l *Ledger) Earliest() uint64 { return l.db.Earliest() }
 
 // Transaction returns a confirmed transaction by its identifier.
 func (l *Ledger) Transaction(id state.ID) (transaction.Transaction, error) {

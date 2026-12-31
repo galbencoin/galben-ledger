@@ -14,6 +14,8 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 
 `OpenWithLogger` receives the local configuration, the network configuration and the original genesis bytes. A new data directory is initialized with the genesis block. An existing one is restored and audited, and unfinished local blocks are recovered.
 
+`OpenWithProgress` is the same operation with a context and an optional function that receives the progress of the storage and of the ledger. Cancelling the context interrupts the opening. The next start continues from the last durable state.
+
 A background task prunes storage. The owner must call `Process` periodically, because activation times and future timestamps depend on the clock. `galben-p2p-service` calls it once per second.
 
 `Close` stops new operations, waits for the active ones and closes the storage. `BeginClose` only stops new operations and `Stopping` signals that moment. Do not call `Close` from a fetch callback.
@@ -26,7 +28,7 @@ A background task prunes storage. The owner must call `Process` periodically, be
 | Branches | `Branch`, `CompareTip` |
 | State | `View`, `ChainSnapshot`, `NetworkStatus`, `HasPendingActivation` |
 | Transactions | `Add`, `CheckTransaction`, `Transaction`, `Transactions` |
-| Address history | `MovementsPage` |
+| Address history | `MovementsPage`, `MovementsPageFrom`, `Earliest` |
 | Mining | `Build`, `Refresh`, `CompleteFresh` |
 | Maintenance | `MaintenanceError` |
 

@@ -161,6 +161,9 @@ func (l *Ledger) ancestor(base *state.View, height uint64) (*state.View, error) 
 	}
 	v := base
 	for v.Height() > height {
+		if err := l.db.Interrupted(); err != nil {
+			return nil, err
+		}
 		data, err := l.db.Undo(v.Tip())
 		if errors.Is(err, disk.ErrDamaged) {
 			// Without its reference, every later rollback also selects a replay.
@@ -195,6 +198,9 @@ func (l *Ledger) ancestor(base *state.View, height uint64) (*state.View, error) 
 	l.log().Info("[ledger] Undo data unavailable; replaying the chain from genesis", "height", height)
 	replayed := l.progress("[ledger] Replaying the chain from genesis")
 	for v.Height() < height {
+		if err := l.db.Interrupted(); err != nil {
+			return nil, err
+		}
 		replayed(v.Height(), height)
 		id, e := viewHash(base, v.Height()+1)
 		if e != nil {
@@ -267,6 +273,9 @@ func (l *Ledger) resolve(base *state.View, id state.Hash, save bool) (*state.Vie
 	// the blocks to replay.
 	var path []state.Hash
 	for {
+		if err := l.db.Interrupted(); err != nil {
+			return nil, 0, err
+		}
 		r, err := l.db.Record(id)
 		if errors.Is(err, disk.ErrMissing) {
 			return nil, 0, &DependencyError{id, fmt.Errorf("%w: %x", state.ErrContext, id)}
@@ -287,6 +296,9 @@ func (l *Ledger) resolve(base *state.View, id state.Hash, save bool) (*state.Vie
 				}
 				rebuilt := l.progress("[ledger] Rebuilding a branch")
 				for i := len(path) - 1; i >= 0; i-- {
+					if e = l.db.Interrupted(); e != nil {
+						return nil, 0, e
+					}
 					rebuilt(uint64(len(path)-1-i), uint64(len(path)))
 					v, e = l.replay(v, path[i], save)
 					if e != nil {
@@ -333,7 +345,7 @@ func (l *Ledger) missing(base *state.View, id state.Hash) (gap state.Hash, found
 			continue
 		}
 		// Without undo data the ancestor is replayed from genesis.
-		for h = 1; h <= fork; h++ {
+		for h = 1; h <= fork && l.db.Interrupted() == nil; h++ {
 			if id, r := l.activeRecord(base, h); r.Body.Length == 0 || l.db.IsDamaged(id) {
 				return id, true
 			}
@@ -875,6 +887,9 @@ func (l *Ledger) recoverPending() ([]state.Hash, error) {
 	ids := l.db.Pending()
 	recovered := l.progress("[ledger] Recovering pending activations")
 	for i, id := range ids {
+		if err := l.db.Interrupted(); err != nil {
+			return nil, errors.Join(result, err)
+		}
 		recovered(uint64(i), uint64(len(ids)))
 		_, err := l.compareTip(id, false)
 		if errors.Is(err, ErrHistoryPending) {

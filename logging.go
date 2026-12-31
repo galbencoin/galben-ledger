@@ -40,6 +40,10 @@ func (l *Ledger) progress(message string) func(done, total uint64) {
 	start := time.Now()
 	last := start
 	return func(done, total uint64) {
+		// Only the recovery of an opening has someone waiting for it.
+		if l.db != nil {
+			l.db.Report(disk.StageRecovering, done, total)
+		}
 		now := time.Now()
 		if now.Sub(last) < progressInterval {
 			return
