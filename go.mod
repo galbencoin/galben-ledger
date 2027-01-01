@@ -46,18 +46,18 @@ require (
 require (
 	galben.org/node/internal/block v1.0.1-0.20270101015313-cbb207772e9b
 	galben.org/node/internal/chain v1.0.1-0.20270101015159-5df84777b3e8
-	galben.org/node/internal/config v1.0.1-0.20270101015529-65d86842a140
+	galben.org/node/internal/config v1.0.1-0.20270101155553-e4a0b36febcd
 	galben.org/node/internal/crypto v1.0.1-0.20270101014736-499d1e38bf08
 	galben.org/node/internal/genesis v1.0.1-0.20270101015454-3a86a537820a
 	galben.org/node/internal/identity v1.0.1-0.20270101015053-b35555e48c38
-	galben.org/node/internal/mempool v1.0.1-0.20270101015555-f8b2c2e598a1
-	galben.org/node/internal/mining v1.0.1-0.20270101015702-bc34637930e8
+	galben.org/node/internal/mempool v1.0.1-0.20270101155748-a111091c30d6
+	galben.org/node/internal/mining v1.0.1-0.20270101155758-e0c0d6dde7c5
 	galben.org/node/internal/monetary v1.0.1-0.20270101014800-dee34fb02609
 	galben.org/node/internal/p2p v1.0.1-0.20270101015331-b12f326ff3bf
 	galben.org/node/internal/protocol v1.0.1-0.20270101015206-aecc7d5c8f42
 	galben.org/node/internal/state v1.0.1-0.20270101015357-85600af6d62d
-	galben.org/node/internal/storage/blockfile v1.0.1-0.20270101015602-96bd4b6920a2
-	galben.org/node/internal/storage/disk v1.0.1-0.20270101015749-73cd6ccb1103
+	galben.org/node/internal/storage/blockfile v1.0.1-0.20270101155748-e32b49abd4dd
+	galben.org/node/internal/storage/disk v1.0.1-0.20270101155834-fae049087ccb
 	galben.org/node/internal/transaction v1.0.1-0.20270101015232-afb3963c4f21
 	galben.org/node/internal/validation v1.0.1-0.20270101015511-dd2eadf3b04b
 	github.com/cockroachdb/pebble/v2 v2.1.7
