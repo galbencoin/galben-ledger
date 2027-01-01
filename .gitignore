@@ -34,3 +34,7 @@ vendor/
 # .idea/
 # .vscode/
 .history/
+/vendor/
+/.history/
+
+/dist/
