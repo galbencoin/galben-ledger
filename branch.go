@@ -432,7 +432,7 @@ func (l *Ledger) commitWith(base, v *state.View, fork uint64, activate func(stat
 		return false, l.db.Resolve(v.Tip())
 	}
 	// Archive nodes must not lose any body of the active chain.
-	if l.cfg.PruneGiB == 0 {
+	if l.cfg.PruneBytes() == 0 {
 		ancestor, err := viewHash(v, fork)
 		if err != nil {
 			return false, err
